@@ -6,6 +6,11 @@ I started MIATA because I use OmniRoute, MCPProxy and other AI development tools
 
 MIATA is a native Swift/iOS project exploring how to move AI infrastructure off the development machine and onto hardware you already own, without jailbreaking or system tweaks.
 
+## Installation and setup
+
+- [MIATA source build and setup](INSTALL-MIATA.md)
+- [HOTWIRE companion setup and release status](INSTALL-HOTWIRE.md)
+
 ## Development progress
 
 The current prototype includes:
