@@ -115,7 +115,7 @@ struct ContentView: View {
                         }
                     }
                     Section("Reusable cloud runtime") {
-                        Text("Configured runtime repository").font(.caption)
+                        Text("jaharcla/miata-cloud-runtime").font(.caption)
                         Text("Authorize the private runtime once. New workspaces from it can claim only the current exact managed session. Never share this token with other repositories.").font(.caption)
                         Button("Authorize reusable runtime") {appState.authorizeRuntimePool()}
                         if !appState.runtimePoolSecret.isEmpty {

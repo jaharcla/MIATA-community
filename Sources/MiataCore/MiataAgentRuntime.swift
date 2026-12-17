@@ -45,8 +45,22 @@ struct MiataAgentWorker: Codable, Sendable {
     var repeatedProposalCount:Int? = nil
     var retrievalEvidenceDigest:String? = nil
     var stagnantRetrievalCount:Int? = nil
+    var readCacheHits:[String:Int]?=nil
+    var contextLookupNotice:String?=nil
+}
+struct AgentConversationTurn: Codable, Sendable, Equatable {
+    let run:UUID
+    let goal:String
+    let status:String
+    let result:String
+}
+struct AgentSideChatTurn: Codable, Sendable {
+    let role:String
+    let text:String
 }
 struct MiataAgentRun: Codable, Sendable {
+    var conversationParent:UUID?=nil
+    var conversationHistory:[AgentConversationTurn]?=nil
     let id: UUID
     let prompt: String
     var amendedGoal:String?=nil
@@ -70,15 +84,37 @@ struct MiataAgentRun: Codable, Sendable {
     var verificationRequired: Bool? = nil
     var evidence: [String:String]? = nil
     var workspace: MiataAgentWorkspaceBinding? = nil
+    var workspaceRoutes:[MiataAgentWorkspaceBinding]?=nil
+    var projectMemory:String?=nil
+    var workspaceHistory:[AgentWorkspaceArchive]?=nil
     var icmRequired:Bool? = nil
     var workspaceTests: [String:String]? = nil
     var workspaceDirty: [String:Bool]? = nil
     var workspaceCommits: [String:String]? = nil
     var workspaceIntegrated: [String:[String]]? = nil
 }
-struct MiataAgentWorkspaceBinding: Codable, Sendable {
+struct MiataAgentWorkspaceBinding: Codable, Sendable, Equatable {
     let node: String
     let context: String
+    var relayNode:String?=nil
+    var auditNode:String?=nil
+    var dispatchNode:String {relayNode ?? node}
+    var auditContext:String {context+"-audit"}
+    var validRoute:Bool {
+        func identifier(_ value:String)->Bool {
+            !value.isEmpty && value.utf8.count<=64 && value.allSatisfy{$0.isASCII && ($0.isLetter || $0.isNumber || "-_".contains($0))}
+        }
+        guard identifier(node),identifier(context),context.utf8.count<=48 else {return false}
+        if let relayNode {
+            guard identifier(relayNode),relayNode != node,node != "native-cloud",auditNode != nil else {return false}
+        }
+        if let auditNode {guard identifier(auditNode),auditNode != node,node != "native-cloud" else {return false}}
+        return true
+    }
+    func destination(for tool:String)->String {
+        if tool=="workspace_audit" {return auditNode ?? "unbound"}
+        return tool.hasPrefix("workspace_") ? node:"miata-gateway"
+    }
 }
 actor MiataAgentRuntime {
     typealias Decide = @Sendable (MiataAgentRun, MiataAgentWorker) async throws -> MiataAgentDecision
@@ -87,7 +123,7 @@ actor MiataAgentRuntime {
     typealias Verify = @Sendable (MiataAgentRun, MiataAgentWorker) async throws -> MiataAgentDecision
     static let workerLimit = 512
     static let parallelLimit = 8
-    static let callLimit = 48
+    static let callLimit = 3072
     static var logicalCapacity:Int {
         min(workerLimit,max(64,Int(ProcessInfo.processInfo.physicalMemory/(1024*1024*1024))*64))
     }
@@ -165,16 +201,30 @@ actor MiataAgentRuntime {
         runs[id] = r
         return r
     }
-    func create(prompt: String, route: String, tools: [String], verify: Bool = false, workspace:MiataAgentWorkspaceBinding? = nil, icmRequired:Bool=false,budget:AgentExecutionBudget?=nil) throws -> MiataAgentRun {
+    func create(prompt: String, route: String, tools: [String], verify: Bool = false, workspace:MiataAgentWorkspaceBinding? = nil, icmRequired:Bool=false,budget:AgentExecutionBudget?=nil,workspaceRoutes:[MiataAgentWorkspaceBinding]?=nil,requestID:UUID?=nil,conversationParent:UUID?=nil) throws -> MiataAgentRun {
         guard active == nil else { throw Failure.busy }
         guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, prompt.utf8.count <= 8192,
-              !route.isEmpty, tools.count <= 24, Set(tools).count == tools.count,
+              !route.isEmpty, tools.count <= 40, Set(tools).count == tools.count,
               tools.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 128 }) else { throw Failure.invalid }
-        let id = UUID()
+        let id = requestID ?? UUID()
+        if requestID != nil {
+            guard try store().load(id)==nil,!FileManager.default.fileExists(atPath:file(id).path) else {throw Failure.busy}
+        }
         var root = MiataAgentWorker(id: UUID(), parent: nil, objective: prompt)
         guard !icmRequired || (workspace != nil && tools.contains("workspace_icm")) else {throw Failure.invalid}
         if icmRequired {root.icmStage="initial"}
         var run=MiataAgentRun(id:id,prompt:prompt,route:route,tools:tools,workers:[root],verificationRequired:verify,workspace:workspace,icmRequired:icmRequired)
+        run.workspaceRoutes=workspaceRoutes
+        if let parent=conversationParent {
+            guard parent != id else {throw Failure.invalid}
+            let previous=try snapshot(parent)
+            guard ["complete","blocked","cancelled"].contains(previous.status) else {throw Failure.invalid}
+            let result=previous.workers.first(where:{$0.parent==nil})?.result ?? "No completed result"
+            let turn=AgentConversationTurn(run:parent,goal:String(previous.activeGoal.prefix(1200)),status:previous.status,result:String(result.prefix(2400)))
+            run.conversationParent=parent
+            run.conversationHistory=Array(((previous.conversationHistory ?? [])+[turn]).suffix(6))
+        }
+        if let workspace {run.projectMemory=try? store().projectMemory(workspace,excluding:id)}
         if let budget {
             guard budget.valid else {throw Failure.invalid}
             run.control=budget.control()
@@ -356,6 +406,7 @@ actor MiataAgentRuntime {
         run.control=c;try save(run)
     }
     private func canDelegate(_ worker:UUID,in run:MiataAgentRun)->Bool {
+        if run.workspace==nil,let routes=run.workspaceRoutes,!routes.isEmpty {return false}
         var current:UUID?=worker
         var depth=0
         var visited=Set<UUID>()
@@ -369,6 +420,27 @@ actor MiataAgentRuntime {
     private func resultFile(_ run:UUID,_ operation:UUID)->URL {
         directory.appendingPathComponent(run.uuidString+".operations",isDirectory:true).appendingPathComponent(operation.uuidString+".result")
     }
+    static let internalWorkspaceTools:Set<String>=["workspace_publish","workspace_sync","workspace_audit","workspace_bootstrap"]
+    static func workspacePreflight(run:MiataAgentRun,worker:MiataAgentWorker,tool:String,args:String)throws {
+        guard tool.hasPrefix("workspace_") else {return}
+        guard run.workspace != nil else {throw AgentPreflightRejection("no-workspace-selected: choose an enrolled context using switch_workspace")}
+        try AgentWorkspaceArguments.validate(args,tool:tool,workspace:run.workspace)
+        if tool=="workspace_bootstrap" {
+            guard run.workspace?.context=="infiniteboard-benchmark",worker.icmStage=="initial",args=="{}" else {
+                throw AgentPreflightRejection("bootstrap-not-eligible")
+            }
+        }
+        guard ["initial","final"].contains(worker.icmStage ?? "") else {return}
+        guard ["workspace_list","workspace_read","workspace_search","workspace_diff","workspace_icm","workspace_write","workspace_replace","workspace_bootstrap"].contains(tool) else {
+            throw AgentPreflightRejection("icm-architect-tool-not-allowed: finish the context walk with complete before implementation or testing")
+        }
+        if ["workspace_write","workspace_replace"].contains(tool) {
+            guard let object=(try? JSONSerialization.jsonObject(with:Data(args.utf8))) as? [String:Any],
+                  let path=object["path"] as? String,MiataServer.icmArchitectPath(path) else {
+                throw AgentPreflightRejection("icm-architect-context-only: no mutation dispatched; create or update context routing, run workspace_icm, then return complete to transition")
+            }
+        }
+    }
     private func dispatch(_ id:UUID,worker:UUID,tool:String,args:String,call:@escaping Call,graph:UUID?=nil,node:String?=nil) async throws->String {
         while true {
             try Task.checkCancellation()
@@ -379,18 +451,79 @@ actor MiataAgentRuntime {
             try await Task.sleep(nanoseconds:100_000_000)
         }
         guard var run=runs[id],var control=run.control,let w=run.workers.first(where:{$0.id==worker}),w.phase=="running",
-              run.tools.contains(tool) || (run.workspace != nil && ["workspace_publish","workspace_sync"].contains(tool)) else {throw Failure.invalid}
+              run.tools.contains(tool) || (run.workspace != nil && Self.internalWorkspaceTools.contains(tool)) || (run.workspaceRoutes != nil && tool=="agent_workspace_route_check") else {throw Failure.invalid}
         guard args.utf8.count<=8192,let object=(try? JSONSerialization.jsonObject(with:Data(args.utf8))) as? [String:Any] else {throw Failure.invalid}
-        let canonical=String(decoding:try JSONSerialization.data(withJSONObject:object,options:[.sortedKeys]),as:UTF8.self)
+        try Self.workspacePreflight(run:run,worker:w,tool:tool,args:args)
+        var normalized=object
+        if tool=="workspace_read",normalized["offset"]==nil {normalized["offset"]=0}
+        if tool=="agent_tool_search",let query=normalized["query"] as? String {
+            normalized["query"]=query.lowercased().split(whereSeparator:{$0.isWhitespace}).joined(separator:" ")
+        }
+        let canonical=String(decoding:try JSONSerialization.data(withJSONObject:normalized,options:[.sortedKeys]),as:UTF8.self)
         let digest=AgentExecutionControl.hash(canonical)
-        let safe=AgentExecutionControl.replaySafe(tool)
-        let prior=control.operations.filter{$0.worker==worker && $0.tool==tool && $0.argumentDigest==digest}
+        let safe=AgentExecutionControl.replaySafe(tool) || (tool=="agent_mcp_call" && AgentCapabilityPolicy.knownRead(object)) || (run.workspace != nil && AgentExecutionControl.workspaceReadOnly(tool))
+        // A Kaggle save creates AND runs the private per-run notebook.
+        if ["agent_mcp_call","agent_cloud_compute"].contains(tool),
+           object["server"] as? String=="kaggle",object["tool"] as? String=="save_notebook" {
+            for previous in control.operations.reversed() where ["agent_mcp_call","agent_cloud_compute"].contains(previous.tool) &&
+                previous.state == .succeeded && !previous.replaySafe {
+                guard let data=try store().receipt(run:id,operation:previous.id),
+                      let value=String(data:data,encoding:.utf8),
+                      AgentExecutionControl.hash(value)==previous.resultDigest,
+                      let reference=Self.kaggleNotebookReference(value,run:id) else {continue}
+                if previous.argumentDigest==digest {
+                    try journal("cloud_receipt_reused",reference,worker:worker,in:&run)
+                    try save(run)
+                    return value
+                }
+                throw AgentPreflightRejection("kaggle-notebook-already-created-use-get_notebook_session_status-and-list_notebook_session_output")
+            }
+        }
+        let prior=control.operations.filter{$0.worker==worker && $0.tool==tool && $0.argumentDigest==digest && ($0.workspaceContext ?? (run.workspaceRoutes==nil ? run.workspace?.context:nil))==run.workspace?.context}
         guard prior.filter({$0.state == .failed}).count<3,
               !prior.contains(where:{$0.state == .uncertain || ($0.state == .succeeded && !$0.replaySafe && !$0.applied)}) else {
             throw AgentStepFailure("operation-retry-not-authorized")
         }
+        // Catalogue discovery is shared per goal revision, not repeated per worker.
+        if ["agent_tool_search","agent_tool_schema"].contains(tool),graph==nil,node==nil,
+           let cached=control.operations.last(where:{$0.tool==tool && $0.argumentDigest==digest && $0.goalRevision==control.goalRevision && $0.state == .succeeded && $0.applied}),
+           let data=try store().receipt(run:id,operation:cached.id),
+           let value=String(data:data,encoding:.utf8),AgentExecutionControl.hash(value)==cached.resultDigest {
+            let count=(run.journal ?? []).filter{$0.kind=="catalogue_cache_hit" && $0.value==cached.id.uuidString}.count
+            guard count<2 else {throw AgentPreflightRejection("catalogue-already-discovered: invoke the matching tool now")}
+            try journal("catalogue_cache_hit",cached.id.uuidString,worker:worker,in:&run)
+            try save(run)
+            return value
+        }
+        if tool=="agent_tool_search" {
+            let recent=control.operations.reversed().prefix(while:{["agent_tool_search","agent_tool_schema"].contains($0.tool)})
+            guard recent.filter({$0.tool=="agent_tool_search"}).count<4 else {
+                throw AgentPreflightRejection("catalogue-discovery-limit: use a discovered capability or report a specific missing tool")
+            }
+        }
+        // Cache only read-only receipts from the same worker and workspace epoch.
+        // Any write, sync, bootstrap, publish, or switch invalidates earlier reads.
+        if tool=="workspace_read",run.workspace != nil,graph==nil,node==nil,
+           let cached=Self.cachedWorkspaceRead(run:run,worker:worker,digest:digest),
+           let data=try store().receipt(run:id,operation:cached.id),
+           let value=String(data:data,encoding:.utf8),
+           AgentExecutionControl.hash(value)==cached.resultDigest,
+           let index=run.workers.firstIndex(where:{$0.id==worker}) {
+            let key=cached.id.uuidString
+            var hits=run.workers[index].readCacheHits ?? [:]
+            let count=hits[key] ?? 0
+            guard count<1 else {
+                throw AgentPreflightRejection("read-repeated-without-change: this exact page is already in your recent evidence; use nextOffset if present, choose a different file, or implement and verify")
+            }
+            hits[key]=count+1
+            if hits.count>128 {hits=[key:count+1]}
+            run.workers[index].readCacheHits=hits
+            try journal("workspace_cache_hit",canonical,worker:worker,in:&run)
+            try save(run)
+            return value
+        }
         var op=AgentOperation(id:UUID(),worker:worker,tool:tool,argumentDigest:digest,goalRevision:control.goalRevision,
-                              destination:tool.hasPrefix("workspace_") ? (run.workspace?.node ?? "unbound"):"miata-gateway",
+                              destination:run.workspace?.destination(for:tool) ?? (tool.hasPrefix("workspace_") ? "unbound":"miata-gateway"),
                               startedAt:Date(),replaySafe:safe)
         if let graph,let node {
             guard safe,var graphs=control.graphs,let g=graphs.firstIndex(where:{$0.id==graph && $0.worker==worker && $0.goalRevision==control.goalRevision}),
@@ -403,6 +536,7 @@ actor MiataAgentRuntime {
             graphs[g].nodes[n].operation=op.id
             control.graphs=graphs;op.graph=graph;op.graphNode=node
         } else if graph != nil || node != nil {throw Failure.invalid}
+        op.workspaceContext=run.workspace?.context
         op.fence=control.operations.count+1
         op.expiresAt=min(control.deadline,Date().addingTimeInterval(90))
         control.operations.append(op);run.control=control
@@ -412,10 +546,11 @@ actor MiataAgentRuntime {
             result=try await call(run,w,tool,args)
         } catch {
             if var fresh=runs[id],var c=fresh.control,let i=c.operations.firstIndex(where:{$0.id==op.id}) {
-                c.operations[i].state=safe ? .failed:.uncertain
+                let knownRejected=error is AgentPreflightRejection
+                c.operations[i].state=(safe || knownRejected) ? .failed:.uncertain
                 c.operations[i].finishedAt=Date()
                 c.operations[i].diagnostic=AgentStepFailure.safeCode(error)
-                if !safe {c.blocker="operation-reconciliation-required"}
+                if !safe && !knownRejected {c.blocker="operation-reconciliation-required"}
                 if let graph,let node,var graphs=c.graphs,
                    let g=graphs.firstIndex(where:{$0.id==graph}),let n=graphs[g].nodes.firstIndex(where:{$0.spec.id==node && $0.operation==op.id}) {
                     graphs[g].nodes[n].state=graphs[g].nodes[n].attempts<3 ? "pending":"failed"
@@ -433,6 +568,9 @@ actor MiataAgentRuntime {
             c.operations[i].state = .succeeded
             c.operations[i].finishedAt=Date()
             c.operations[i].resultDigest=AgentExecutionControl.hash(result)
+            if tool=="agent_tool_search" {
+                try journal("capability_discovery",Self.clipped(result,3200),worker:worker,in:&fresh)
+            }
             c.operations[i].resultBytes=data.count
             c.operations[i].applied=safe
             c.resultBytes+=data.count
@@ -460,6 +598,76 @@ actor MiataAgentRuntime {
         }
         guard fresh.status=="running",Date()<c.deadline,c.blocker==nil else {throw Failure.interrupted}
         return result
+    }
+    static func kaggleNotebookReference(_ value:String,run:UUID)->String? {
+        guard let root=(try? JSONSerialization.jsonObject(with:Data(value.utf8))) as? [String:Any] else {return nil}
+        var candidates=[root]
+        if let structured=root["structuredContent"] as? [String:Any] {candidates.append(structured)}
+        for item in root["content"] as? [[String:Any]] ?? [] {
+            if let text=item["text"] as? String,
+               let decoded=(try? JSONSerialization.jsonObject(with:Data(text.utf8))) as? [String:Any] {candidates.append(decoded)}
+        }
+        let slug=AgentCapabilityPolicy.ownedPrefix(run)
+        for candidate in candidates {
+            guard candidate["kernel_id"] is Int, candidate["version_number"] is Int,
+                  let ref=candidate["ref"] as? String else {continue}
+            let parts=ref.split(separator:"/")
+            if parts.count>=2,parts.last==Substring(slug) {
+                return String(parts.suffix(2).joined(separator:"/"))
+            }
+        }
+        return nil
+    }
+    static func cachedWorkspaceRead(run:MiataAgentRun,worker:UUID,digest:String)->AgentOperation? {
+        guard let binding=run.workspace,let control=run.control,control.quiescent else {return nil}
+        let start=run.workspaceHistory?.last?.operationEnd ?? 0
+        guard start<=control.operations.count else {return nil}
+        let epoch=control.operations.dropFirst(start)
+        for operation in epoch.reversed() {
+            guard operation.workspaceContext==binding.context else {continue}
+            // Conservative invalidation includes every possible workspace mutation.
+            if operation.tool.hasPrefix("workspace_") && !AgentExecutionControl.workspaceReadOnly(operation.tool) && operation.tool != "workspace_test" {return nil}
+            if operation.worker==worker && operation.tool=="workspace_read" && operation.argumentDigest==digest &&
+                operation.destination==binding.destination(for:"workspace_read") && operation.goalRevision==control.goalRevision &&
+                operation.state == .succeeded && operation.applied && operation.resultDigest != nil {return operation}
+        }
+        return nil
+    }
+    func currentReadEvidence(run:MiataAgentRun,worker:UUID)->[String] {
+        guard let binding=run.workspace,let control=run.control,control.quiescent else {return []}
+        let start=run.workspaceHistory?.last?.operationEnd ?? 0
+        guard start<=control.operations.count else {return []}
+        var seen=Set<String>(),result=[String](),bytes=0
+        for operation in control.operations.dropFirst(start).reversed() {
+            guard operation.workspaceContext==binding.context else {continue}
+            if operation.tool.hasPrefix("workspace_") && !AgentExecutionControl.workspaceReadOnly(operation.tool) && operation.tool != "workspace_test" {break}
+            guard operation.worker==worker,operation.tool=="workspace_read",operation.goalRevision==control.goalRevision,
+                  operation.destination==binding.destination(for:"workspace_read"),operation.state == .succeeded,operation.applied,
+                  seen.insert(operation.argumentDigest).inserted,
+                  let data=try? store().receipt(run:run.id,operation:operation.id),
+                  let text=String(data:data,encoding:.utf8),AgentExecutionControl.hash(text)==operation.resultDigest else {continue}
+            if bytes+data.count>12000 {continue}
+            result.append(text);bytes+=data.count
+            if result.count>=6 {break}
+        }
+        return result
+    }
+    static func decisionEvidence(_ worker:MiataAgentWorker,run:MiataAgentRun)->[MiataAgentFact] {
+        // Relevance alone repeatedly hid the most recent tool results. Reserve space
+        // for ordered recent evidence, then add only distinct relevant older facts.
+        let own=(run.journal ?? []).filter{$0.worker==worker.id}
+        let recent=Array(own.suffix(14))
+        let ids=Set(recent.map(\.sequence))
+        let shared=(run.journal ?? []).filter{$0.worker != worker.id && ($0.kind=="capability_discovery")}.suffix(4)
+        let sharedIDs=Set(shared.map(\.sequence))
+        let older=Array(shared)+retrieve(worker.objective,run:run,limit:8).filter{!ids.contains($0.sequence) && !sharedIDs.contains($0.sequence)}
+        var chosen:[MiataAgentFact]=[];var bytes=0
+        for f in (Array(recent.reversed())+older) {
+            let size=f.value.utf8.count
+            if bytes+size>24000 {continue}
+            chosen.append(f);bytes+=size
+        }
+        return chosen.sorted{$0.sequence<$1.sequence}
     }
     private func prepareGraph(_ decision:MiataAgentDecision,id:UUID,worker:UUID)throws->UUID {
         guard var run=runs[id],run.status=="running",var c=run.control,c.blocker==nil,c.drainRequested != true,
@@ -577,18 +785,33 @@ actor MiataAgentRuntime {
         expandBudget(&run)
         return true
     }
+    static func canSwitchWorkspace(_ run:MiataAgentRun,worker:UUID)->Bool {
+        guard run.workspaceRoutes != nil,run.workers.count==1,run.workers.first?.id==worker,
+              run.control?.quiescent==true,run.control?.blocker==nil,(run.workspaceHistory?.count ?? 0)<8 else {return false}
+        guard run.workspace != nil else {return true}
+        // No dirty edits are abandoned; verified published evidence is archived before switching.
+        let changed=run.workspaceDirty?.values.contains(true)==true
+        if changed {
+            guard run.workers.first?.icmStage=="maintained",
+                  run.workspaceTests?[worker.uuidString] != nil,run.workspaceCommits?[worker.uuidString] != nil else {return false}
+        }
+        return true
+    }
     private func apply(_ decision: MiataAgentDecision, to id: UUID, worker: UUID, call: @escaping Call) async throws {
         guard var r = runs[id], r.status == "running", let i = r.workers.firstIndex(where: { $0.id == worker }),
               r.workers[i].phase == "running" else { return }
         guard let control=r.control,control.blocker==nil,!control.uncertain,control.drainRequested != true,Date()<control.deadline else {throw AgentStepFailure("execution-governor-denied")}
         let message = Self.clipped(decision.message)
-        if ["progress","tool","swarm","problem","program","remember"].contains(decision.kind) {
+        if ["progress","tool","swarm","problem","program","remember","switch_workspace"].contains(decision.kind) {
             var proposal=decision
             if decision.kind=="tool" {
                 proposal=MiataAgentDecision(kind:"tool",message:"",tool:decision.tool,arguments:decision.arguments)
                 if let args=decision.arguments,let object=try? JSONSerialization.jsonObject(with:Data(args.utf8)) {
                     proposal.arguments=String(decoding:try JSONSerialization.data(withJSONObject:object,options:[.sortedKeys]),as:UTF8.self)
                 }
+            }
+            if decision.kind=="switch_workspace" {
+                proposal=MiataAgentDecision(kind:"switch_workspace",message:"",key:decision.key)
             }
             let encoder=JSONEncoder();encoder.outputFormatting=[.sortedKeys]
             let fingerprint=AgentExecutionControl.hash((r.workers[i].icmStage ?? "")+String(decoding:try encoder.encode(proposal),as:UTF8.self))
@@ -602,7 +825,7 @@ actor MiataAgentRuntime {
         }
         try journal(decision.kind,decision.message,worker:worker,in:&r)
         let architect=r.workers[i].icmStage=="initial" || r.workers[i].icmStage=="final"
-        if architect && !["complete","progress","tool","program","remember","recall"].contains(decision.kind) {
+        if architect && !["complete","progress","tool","program","remember","recall","switch_workspace"].contains(decision.kind) {
             throw AgentStepFailure("icm-architect-action-not-allowed")
         }
         switch decision.kind {
@@ -645,7 +868,7 @@ actor MiataAgentRuntime {
                 }
                 try save(r);return
             }
-            if r.workspaceDirty?[worker.uuidString] == true && (r.workspaceTests?[worker.uuidString] == nil || r.workspaceCommits?[worker.uuidString] == nil) {
+            if (r.workspaceDirty?[worker.uuidString] == true || r.workspace?.auditNode != nil) && (r.workspaceTests?[worker.uuidString] == nil || r.workspaceCommits?[worker.uuidString] == nil) {
                 note("Completion blocked: run workspace_test on the current revision.",&r.workers[i])
                 r.workers[i].phase = "ready"
                 try save(r);return
@@ -659,6 +882,43 @@ actor MiataAgentRuntime {
             } else {
                 r.hive[worker.uuidString] = message; r.workers[i].phase = "complete"
             }
+        case "switch_workspace":
+            let routes=r.workspaceRoutes ?? []
+            guard let context=decision.key,let next=routes.first(where:{$0.context==context}) else {
+                let notice="No enrolled specialized workspace with that key. Available specialized contexts: "+(routes.isEmpty ? "none":routes.map(\.context).joined(separator:", "))+". This is not a complete inventory of repositories or Codespaces. Discover live node capabilities with agent_node_inventory, then use cloud.github.inventory and poll agent_node_job for the exact repository and Codespace. Use an authorized matching general executor or report its actual blocker. Never substitute an unrelated workspace."
+                try journal("workspace_selection_unavailable",notice,worker:worker,in:&r)
+                note(notice,&r.workers[i])
+                r.workers[i].phase="ready"
+                try save(r);return
+            }
+            if next==r.workspace {
+                let notice="Workspace already selected: "+next.context+". Continue with current workspace tools."
+                try journal("workspace_already_selected",notice,worker:worker,in:&r)
+                note(notice,&r.workers[i])
+                r.workers[i].phase="ready"
+                try save(r);return
+            }
+            guard Self.canSwitchWorkspace(r,worker:worker) else {
+                throw AgentStepFailure("workspace-switch-deferred: finish the current context, test and publish edits, and settle pending operations")
+            }
+            try save(r)
+            let args=String(decoding:try JSONEncoder().encode(next),as:UTF8.self)
+            _=try await call(r,r.workers[i],"agent_workspace_route_check",args)
+            guard var fresh=runs[id],fresh.status=="running",let j=fresh.workers.firstIndex(where:{$0.id==worker}),
+                  fresh.workspace==r.workspace,Self.canSwitchWorkspace(fresh,worker:worker) else {throw Failure.interrupted}
+            if let previous=fresh.workspace {
+                var history=fresh.workspaceHistory ?? []
+                history.append(.init(binding:previous,operationEnd:fresh.control?.operations.count ?? 0,tests:fresh.workspaceTests ?? [:],commits:fresh.workspaceCommits ?? [:]))
+                fresh.workspaceHistory=history
+            }
+            fresh.workspace=next;fresh.icmRequired=true
+            fresh.projectMemory=try? store().projectMemory(next,excluding:id)
+            fresh.workspaceTests=nil;fresh.workspaceCommits=nil;fresh.workspaceDirty=nil;fresh.workspaceIntegrated=nil
+            fresh.workers[j].icmStage="initial";fresh.workers[j].verification=nil
+            fresh.workers[j].result=nil;fresh.workers[j].phase="ready";fresh.workers[j].mode="work"
+            note("Workspace selected: "+next.context+". Initialize this workspace's ICM before source edits.",&fresh.workers[j])
+            try journal("workspace_selected",next.context,worker:worker,in:&fresh)
+            try save(fresh);return
         case "progress":
             note(message, &r.workers[i]); r.workers[i].phase = "ready"
         case "remember":
@@ -669,10 +929,40 @@ actor MiataAgentRuntime {
         case "program":
             guard let instructions=decision.program,!instructions.isEmpty,
                   instructions.count<=AgentContextProgram.instructionLimit else {throw Failure.invalid}
+            try AgentContextProgram.validate(instructions,worker:worker,allowedTools:r.tools)
+            // Preflight statically known edit destinations for the entire program before any tool runs.
+            for instruction in instructions where instruction.op=="tool" {
+                if let name=instruction.tool,AgentWorkspaceArguments.mutations.contains(name),let args=instruction.arguments {
+                    try AgentWorkspaceArguments.validate(args,tool:name,workspace:r.workspace,allowReferences:true)
+                }
+            }
             let source=String(decoding:try JSONEncoder().encode(instructions),as:UTF8.self)
             try journal("program_source",source,worker:worker,in:&r)
             try save(r)
-            try await executeProgram(instructions,id:id,worker:worker,call:call)
+            do {
+                try await executeProgram(instructions,id:id,worker:worker,call:call)
+            } catch let partial as PartialBatch {
+                guard var fresh=runs[id],fresh.status=="running",fresh.control?.blocker==nil,
+                      let j=fresh.workers.firstIndex(where:{$0.id==worker}) else {throw Failure.interrupted}
+                let notice="Batch returned "+String(partial.succeeded)+" successful results; failed destinations: "+partial.failed.joined(separator:", ")+". Successful variables are available. Failed values were not stored. Dependent instructions stopped; use the successful evidence or retry only the necessary failed read."
+                fresh.workers[j].phase="ready"
+                fresh.workers[j].contextLookupNotice=Self.clipped(notice)
+                try journal("batch_partial_observation",notice,worker:worker,in:&fresh)
+                note(notice,&fresh.workers[j])
+                try save(fresh)
+            } catch let miss as AgentContextLookupMiss {
+                // A missing lookup is an observation, not a failed mutation or
+                // a retry-budget failure. Stop dependent instructions, preserve
+                // completed receipts, and let the model choose its next action.
+                guard var fresh=runs[id],fresh.status=="running",fresh.control?.blocker==nil,
+                      let j=fresh.workers.firstIndex(where:{$0.id==worker}) else {throw Failure.interrupted}
+                let notice=AgentContextProgram.missingNotice(miss,run:fresh,worker:worker)
+                fresh.workers[j].contextLookupNotice=notice
+                fresh.workers[j].phase="ready"
+                try journal("context_lookup",notice,worker:worker,in:&fresh)
+                note(notice,&fresh.workers[j])
+                try save(fresh)
+            }
             return
         case "recall":
             var retrieval=r
@@ -690,8 +980,15 @@ actor MiataAgentRuntime {
             }
         case "swarm":
             let accepted = decision.plan.map { spawnPlan($0,parent:worker,in:&r) } ?? spawn(decision.tasks ?? [],parent:worker,in:&r)
-            guard accepted else { throw Failure.invalid }
-            note(message, &r.workers[i]); r.workers[i].phase = "waiting"
+            if accepted {
+                note(message, &r.workers[i]); r.workers[i].phase = "waiting"
+            } else {
+                let notice="Delegation was not admitted. Continue as the current worker; select a suitable enrolled workspace before delegation, or proceed with cloud-only tasks. This is not model-budget exhaustion."
+                r.workers[i].contextLookupNotice=notice
+                r.workers[i].phase="ready"
+                try journal("delegation_deferred",notice,worker:worker,in:&r)
+                note(notice,&r.workers[i])
+            }
         case "problem":
             r.workers[i].mode = "repair"
             r.workers[i].attempts += 1
@@ -701,13 +998,19 @@ actor MiataAgentRuntime {
             else {
                 // The original worker repairs; only explicitly independent tasks continue.
                 if let tasks = decision.tasks, !tasks.isEmpty {
-                    guard spawn(tasks, parent: worker, in: &r) else { throw Failure.budget }
+                    if !spawn(tasks,parent:worker,in:&r) {
+                        let notice="Delegation was not admitted. Continue directly with an approved tool or select a suitable workspace. Model budget is not exhausted."
+                        r.workers[i].contextLookupNotice=notice
+                        try journal("delegation_deferred",notice,worker:worker,in:&r)
+                        note(notice,&r.workers[i])
+                    }
                 }
                 r.workers[i].phase = "ready"
             }
         case "tool":
             guard let name = decision.tool, r.tools.contains(name), let args = decision.arguments,
                   args.utf8.count <= 8192, (try? JSONSerialization.jsonObject(with: Data(args.utf8))) is [String:Any] else { throw Failure.invalid }
+            try Self.workspacePreflight(run:r,worker:r.workers[i],tool:name,args:args)
             if ["workspace_write","workspace_replace"].contains(name) {
                 if r.icmRequired==true && r.workers[i].icmStage=="maintained" {r.workers[i].icmStage="implementation"}
                 var dirty=r.workspaceDirty ?? [:];dirty[worker.uuidString]=true;r.workspaceDirty=dirty
@@ -717,6 +1020,9 @@ actor MiataAgentRuntime {
             if name == "workspace_test" {r.workspaceTests?.removeValue(forKey:worker.uuidString)}
             note("Tool requested: " + name, &r.workers[i])
             try journal("tool_intent",name,worker:worker,in:&r)
+            if AgentExecutionControl.workspaceReadOnly(name) {
+                try journal("workspace_request",name+" "+String(args.prefix(1024)),worker:worker,in:&r)
+            }
             try save(r) // Durable intent before any external call.
             do {
                 let result = try await call(r, r.workers[i], name, args)
@@ -732,6 +1038,16 @@ actor MiataAgentRuntime {
                               [40,64].contains(commit.count),commit.allSatisfy({"0123456789abcdef".contains($0)}),
                               let latest=runs[id],latest.status == "running" else {throw Failure.invalid}
                         fresh=latest
+                        if let binding=fresh.workspace,let audit=binding.auditNode {
+                            let auditArgs=String(decoding:try JSONSerialization.data(withJSONObject:["digest":digest,"commit":commit]),as:UTF8.self)
+                            let receipt=try await call(fresh,fresh.workers[j],"workspace_audit",auditArgs)
+                            guard let verified=try JSONSerialization.jsonObject(with:Data(receipt.utf8)) as? [String:Any],
+                                  verified["verified"] as? Bool==true,verified["digest"] as? String==digest,
+                                  verified["commit"] as? String==commit,verified["executionNode"] as? String==audit,
+                                  let audited=runs[id],audited.status=="running" else {throw AgentStepFailure("independent-workspace-audit-failed")}
+                            fresh=audited
+                            try journal("workspace_independent_audit",receipt,worker:worker,in:&fresh)
+                        }
                         var commits=fresh.workspaceCommits ?? [:];commits[worker.uuidString]=commit;fresh.workspaceCommits=commits
                         try journal("workspace_published",published,worker:worker,in:&fresh)
                     }
@@ -739,6 +1055,7 @@ actor MiataAgentRuntime {
                 }
                 try journal("tool_result",result,worker:worker,in:&fresh)
                 note("Tool result (untrusted data): " + result, &fresh.workers[j])
+                fresh.workers[j].contextLookupNotice=nil
                 fresh.workers[j].phase = "ready"; try save(fresh)
             } catch {
                 try recover(id, worker: worker, reason: "Tool failed: "+AgentStepFailure.safeCode(error))
@@ -754,7 +1071,20 @@ actor MiataAgentRuntime {
             try Task.checkCancellation()
             guard var r=runs[id],r.status=="running",let index=r.workers.firstIndex(where:{$0.id==worker}),
                   r.workers[index].phase=="running" else {throw Failure.interrupted}
-            let instruction=instructions[pc]
+            var instruction=instructions[pc]
+            if instruction.op=="get",let source=instruction.source ?? instruction.key {
+                do {_=try AgentContextProgram.value(source,run:r,worker:worker)}
+                catch let miss as AgentContextLookupMiss {
+                    guard r.workspace != nil,r.tools.contains("workspace_read"),
+                          let path=AgentContextProgram.workspaceFile(source) else {throw miss}
+                    let offset=instruction.offset ?? 0
+                    guard offset>=0 else {throw AgentStepFailure("context-offset-invalid")}
+                    let resultKey="file_reads/"+AgentExecutionControl.hash(path+"@"+String(offset))
+                    let args=String(decoding:try JSONSerialization.data(withJSONObject:["path":path,"offset":offset],options:[.sortedKeys]),as:UTF8.self)
+                    instruction=AgentProgramInstruction(op:"tool",key:resultKey,tool:"workspace_read",arguments:args)
+                    try journal("context_file_lookup","Resolved file lookup through approved workspace_read: "+path+" @"+String(offset),worker:worker,in:&r)
+                }
+            }
             func key() throws -> String {
                 guard let k=instruction.key else {throw Failure.invalid};return k
             }
@@ -788,7 +1118,7 @@ actor MiataAgentRuntime {
                 let v=try value(instruction.source ?? instruction.key)
                 output=try AgentContextProgram.page(v,offset:instruction.offset ?? 0)
             case "list":
-                let keys=["ORIGINAL_GOAL","ACTIVE_GOAL","ACTIVE_GOAL_REVISION"]+(r.variables ?? [:]).keys.sorted()
+                let keys=try AgentContextProgram.listedKeys(r,worker:worker,scope:instruction.source)
                 output=try AgentContextProgram.page(keys.joined(separator:"\n"),offset:instruction.offset ?? 0)
             case "recipes":
                 let result=try AgentRecipeStore(directory:directory).find(instruction.value ?? "")
@@ -820,9 +1150,10 @@ actor MiataAgentRuntime {
                 guard let name=instruction.tool,r.tools.contains(name),
                       !name.hasPrefix("workspace_") || r.workspace != nil,
                       let destination=instruction.key else {throw AgentStepFailure("program-tool-not-approved")}
-                let args=try instruction.source.map{try value($0)} ?? instruction.arguments ?? "{}"
+                let rawArgs=try instruction.source.map{try value($0)} ?? instruction.arguments ?? "{}"
+                let args=try AgentWorkspaceArguments.resolve(rawArgs,tool:name,run:r,worker:worker)
                 guard args.utf8.count<=8192,(try? JSONSerialization.jsonObject(with:Data(args.utf8))) is [String:Any],
-                      (r.programCalls ?? 0)<min(4096,(r.callBudget ?? Self.callLimit)*4) else {throw Failure.budget}
+                      (r.programCalls ?? 0)<(r.control?.toolLimit ?? 1024) else {throw Failure.budget}
                 _=try AgentContextProgram.key(destination,worker:worker,write:true)
                 r.programCalls=(r.programCalls ?? 0)+1
                 try journal("program_tool_intent",name,worker:worker,in:&r)
@@ -850,6 +1181,14 @@ actor MiataAgentRuntime {
                 guard var fresh=runs[id],fresh.status=="running" else {throw Failure.interrupted}
                 try journal("program_tool_result",result,worker:worker,in:&fresh)
                 try AgentContextProgram.set(destination,value:result,run:&fresh,worker:worker)
+                // Preserve this durable instruction when a later instruction fails.
+                if !name.hasPrefix("workspace_"),var c=fresh.control,
+                   let receipt=c.operations.lastIndex(where:{$0.worker==worker && $0.tool==name &&
+                       $0.state == .succeeded && !$0.applied &&
+                       $0.resultDigest==AgentExecutionControl.hash(result)}) {
+                    c.operations[receipt].applied=true
+                    fresh.control=c
+                }
                 r=fresh;output="Stored tool result in "+destination
             default:throw AgentStepFailure("unknown-program-operation")
             }
@@ -865,32 +1204,41 @@ actor MiataAgentRuntime {
         guard var r=runs[id],r.status=="running",let i=r.workers.firstIndex(where:{$0.id==worker}) else {throw Failure.interrupted}
         r.workers[i].phase="ready"
         r.workers[i].lastFailure=nil
+        r.workers[i].contextLookupNotice=nil
         r.workers[i].attempts=0
         r.workers[i].mode="work"
         try journal("program_completed","All program instructions finished",worker:worker,in:&r)
         try save(r)
     }
+    private struct PartialBatch:Error,Sendable {let failed:[String];let succeeded:Int}
     private func executeBatch(_ calls:[AgentProgramCall],id:UUID,worker:UUID,call:@escaping Call) async throws {
         guard var run=runs[id],run.status=="running",let w=run.workers.first(where:{$0.id==worker}) else {throw Failure.interrupted}
         let count=calls.count
-        guard (run.programCalls ?? 0)+count<=min(4096,(run.callBudget ?? Self.callLimit)*4) else {throw Failure.budget}
+        guard (run.programCalls ?? 0)+count<=(run.control?.toolLimit ?? 1024) else {throw Failure.budget}
         var destinations=Set<String>()
         var prepared:[(String,String,String)]=[]
         for item in calls {
-            guard run.tools.contains(item.tool),!item.tool.hasPrefix("workspace_") else {throw AgentStepFailure("batch-tool-not-approved")}
+            guard run.tools.contains(item.tool),
+                  !item.tool.hasPrefix("workspace_") || run.workspace != nil else {throw AgentStepFailure("batch-tool-not-approved")}
             let key=try AgentContextProgram.key(item.key,worker:worker,write:true)
             guard destinations.insert(key).inserted else {throw AgentStepFailure("batch-duplicate-destination")}
             let args=try item.source.map{try AgentContextProgram.value($0,run:run,worker:worker)} ?? item.arguments ?? "{}"
             guard args.utf8.count<=8192,(try? JSONSerialization.jsonObject(with:Data(args.utf8))) is [String:Any] else {throw AgentStepFailure("invalid-batch-arguments")}
+            guard AgentExecutionControl.batchSafe(item.tool,encodedArguments:args) else {throw AgentStepFailure("batch-tool-not-approved")}
             prepared.append((item.tool,item.key,args))
         }
-        var failed=false
-        for base in stride(from:0,to:count,by:4) {
+        var failed=[String](),succeeded=0
+        // The enrolled workspace relay has one ordered fence stream. Batch its
+        // read decisions, but keep the actual dispatch ordered. Native pure
+        // tools retain four-way concurrent execution.
+        let width=prepared.contains(where:{$0.0.hasPrefix("workspace_")}) ? 1:4
+        for base in stride(from:0,to:count,by:width) {
             try Task.checkCancellation()
             guard var latest=runs[id],latest.status=="running" else {throw Failure.interrupted}
-            let chunk=Array(prepared[base..<min(base+4,count)])
-            guard (latest.programCalls ?? 0)+chunk.count<=min(4096,(latest.callBudget ?? Self.callLimit)*4) else {throw Failure.budget}
+            let chunk=Array(prepared[base..<min(base+width,count)])
+            guard (latest.programCalls ?? 0)+chunk.count<=(latest.control?.toolLimit ?? 1024) else {throw Failure.budget}
             latest.programCalls=(latest.programCalls ?? 0)+chunk.count
+            try journal("batch_group",String(chunk.count),worker:worker,in:&latest)
             for item in chunk {try journal("batch_tool_intent",item.0+" -> "+item.1,worker:worker,in:&latest)}
             try save(latest)
             run=latest
@@ -910,16 +1258,26 @@ actor MiataAgentRuntime {
             guard var fresh=runs[id],fresh.status=="running" else {throw Failure.interrupted}
             for (index,result,ok) in results {
                 let item=chunk[index]
-                let stored=ok ? result:"ERROR: "+result
-                try journal(ok ? "batch_tool_result":"batch_tool_failure",stored,worker:worker,in:&fresh)
-                try AgentContextProgram.set(item.1,value:stored,run:&fresh,worker:worker)
-                try journal("context_variable",item.1+": "+stored,worker:worker,in:&fresh)
-                if !ok {failed=true}
+                if ok {
+                    try journal("batch_tool_result",result,worker:worker,in:&fresh)
+                    try AgentContextProgram.set(item.1,value:result,run:&fresh,worker:worker)
+                    try journal("context_variable",item.1+": "+result,worker:worker,in:&fresh)
+                    succeeded+=1
+                } else {
+                    let resolved=try AgentContextProgram.key(item.1,worker:worker,write:true)
+                    fresh.variables?.removeValue(forKey:resolved)
+                    let error=item.1+": "+result
+                    try journal("batch_tool_failure",error,worker:worker,in:&fresh)
+                    failed.append(error)
+                }
                 try save(fresh)
                 fresh=runs[id]!
             }
         }
-        if failed {throw AgentStepFailure("batch-partial-failure")}
+        if !failed.isEmpty {
+            if succeeded==0 {throw AgentStepFailure("batch-all-failed")}
+            throw PartialBatch(failed:failed,succeeded:succeeded)
+        }
     }
     private func recover(_ id: UUID, worker: UUID, reason: String) throws {
         guard var r = runs[id], r.status == "running", let i = r.workers.firstIndex(where: { $0.id == worker }) else { return }
@@ -1002,7 +1360,23 @@ actor MiataAgentRuntime {
             guard latest.control?.drainRequested != true else {throw AgentStepFailure("drain-requested")}
             guard latest.control?.blocker==nil,Date()<(latest.control?.deadline ?? .distantPast) else {throw AgentStepFailure("execution-governor-denied")}
             guard latest.status=="running",let current=latest.workers.first(where:{$0.id==worker.id}) else {return worker.id}
-            if let graph=latest.control?.graphs?.first(where:{$0.worker==worker.id && $0.goalRevision==latest.control?.goalRevision && !$0.terminal}) {
+            if current.icmStage=="initial",latest.workspace?.context=="infiniteboard-benchmark",
+               !(latest.control?.operations.contains(where:{$0.worker==worker.id && $0.tool=="workspace_bootstrap" && $0.workspaceContext==latest.workspace?.context && $0.state == .succeeded}) ?? false) {
+                let report=try await dispatched(latest,current,"workspace_bootstrap","{}")
+                guard var fresh=runs[id],fresh.status=="running",let j=fresh.workers.firstIndex(where:{$0.id==worker.id}),
+                      let object=try JSONSerialization.jsonObject(with:Data(report.utf8)) as? [String:Any] else {throw Failure.invalid}
+                try journal("icm_bootstrap",report,worker:worker.id,in:&fresh)
+                if object["changed"] as? Bool==true {
+                    var dirty=fresh.workspaceDirty ?? [:];dirty[worker.id.uuidString]=true;fresh.workspaceDirty=dirty
+                    fresh.workspaceTests?.removeValue(forKey:worker.id.uuidString);fresh.workspaceCommits?.removeValue(forKey:worker.id.uuidString)
+                }
+                if object["passed"] as? Bool==true {
+                    fresh.workers[j].icmStage="implementation"
+                    fresh.workers[j].attempts=0;fresh.workers[j].mode="work";fresh.workers[j].lastFailure=nil
+                    note("ICM routing initialized and validated by the controller. Inspect project instructions and proceed with implementation.",&fresh.workers[j])
+                } else {note("ICM bootstrap needs context repair: "+report,&fresh.workers[j])}
+                fresh.workers[j].phase="ready";try save(fresh)
+            } else if let graph=latest.control?.graphs?.first(where:{$0.worker==worker.id && $0.goalRevision==latest.control?.goalRevision && !$0.terminal}) {
                 try await driveGraph(id,worker:worker.id,graph:graph.id,call:call)
             } else if current.verification == "pending" {
                 let judgment:MiataAgentDecision?
@@ -1034,6 +1408,15 @@ actor MiataAgentRuntime {
             }
             let failed=(runs[id]?.workers.first(where:{$0.id==worker.id})?.attempts ?? 0)>current.attempts
             try acknowledgeStep(id,worker:worker.id,failed:failed)
+            // Reset only on actual new successful tool receipts, not progress chatter.
+            // Per-operation retry limits, repeated-proposal limits, total budget and
+            // reconciliation blockers still apply.
+            if !failed,var fresh=runs[id],fresh.status=="running",fresh.control?.blocker==nil,
+               let j=fresh.workers.firstIndex(where:{$0.id==worker.id}),fresh.workers[j].attempts>0,
+               fresh.control?.operations.dropFirst(latest.control?.operations.count ?? 0).contains(where:{$0.worker==worker.id && $0.state == .succeeded && $0.applied})==true {
+                fresh.workers[j].attempts=0;fresh.workers[j].mode="work";fresh.workers[j].lastFailure=nil
+                try save(fresh)
+            }
         } catch {
             try? acknowledgeStep(id,worker:worker.id,failed:true)
             if !Task.isCancelled {

@@ -4,7 +4,7 @@ struct NativeAgentEnrollment:Codable {
     let name:String
     let repository:String
     let token:String
-    static let runtimeRepository=ProcessInfo.processInfo.environment["MIATA_RUNTIME_REPOSITORY"] ?? "your-org/miata-cloud-runtime"
+    static let runtimeRepository="jaharcla/miata-cloud-runtime"
     func matches(name:String,repository:String)->Bool {
         self.repository==repository && (self.name==name ||
             (self.name=="*" && repository==Self.runtimeRepository && NativeCodespaces.validName(name)))

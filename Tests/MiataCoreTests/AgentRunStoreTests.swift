@@ -113,7 +113,7 @@ final class AgentRunStoreTests:XCTestCase {
         let rt=MiataAgentRuntime(directory:dir)
         let run=try await rt.create(prompt:"Edit",route:"miata/auto",tools:["workspace_write"],
             workspace:.init(node:"fixture",context:"fixture"))
-        try await rt.launch(run.id,decide:{_,_ in .init(kind:"tool",message:"Edit",tool:"workspace_write",arguments:"{}")},
+        try await rt.launch(run.id,decide:{_,_ in .init(kind:"tool",message:"Edit",tool:"workspace_write",arguments:#"{"path":"source.py","text":"fixture"}"#)},
             call:{_,_,_,_ in throw AgentStepFailure("lost-response")})
         var blocked=run
         for _ in 0..<300 {

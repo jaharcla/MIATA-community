@@ -70,6 +70,24 @@ final class AgentRunStore {
             return run
         }
     }
+    func projectMemory(_ binding:MiataAgentWorkspaceBinding,excluding:UUID)throws->String {
+        // JSON is stored as a blob; cast explicitly for SQLite JSON compatibility.
+        // Limit decoded runs, and require exact enrolled logical node and context.
+        try statement("SELECT payload FROM runs WHERE id!=? AND json_extract(CAST(payload AS TEXT),'$.status')='complete' AND json_extract(CAST(payload AS TEXT),'$.workspace.node')=? AND json_extract(CAST(payload AS TEXT),'$.workspace.context')=? ORDER BY rowid DESC LIMIT 12;"){s in
+            try bind(s,1,excluding.uuidString);try bind(s,2,binding.node);try bind(s,3,binding.context)
+            var lines:[String]=[];var bytes=0
+            while sqlite3_step(s)==SQLITE_ROW {
+                let run=try JSONDecoder().decode(MiataAgentRun.self,from:blob(s,0,limit:16*1024*1024))
+                guard run.workspace==binding,run.control?.quiescent==true,run.control?.blocker==nil,
+                      let commits=run.workspaceCommits,!commits.isEmpty,let tests=run.workspaceTests,
+                      commits.keys.allSatisfy({tests[$0] != nil}) else {continue}
+                let summary=AgentProjectMemory.summary(run)
+                if bytes+summary.utf8.count>6000 {break}
+                lines.append(summary);bytes+=summary.utf8.count
+            }
+            return lines.joined(separator:"\n")
+        }
+    }
     func receipt(run:UUID,operation:UUID)throws->Data? {
         try statement("SELECT payload FROM receipts WHERE run_id=? AND op_id=?;"){s in
             try bind(s,1,run.uuidString);try bind(s,2,operation.uuidString)
@@ -87,8 +105,22 @@ final class AgentRunStore {
             guard current?.revision==expected,expected.map({run.revision==$0+1}) ?? true else {throw Failure.revisionConflict}
             if let current {
                 guard current.prompt==run.prompt,current.tools==run.tools,current.route==run.route,
+                      current.workspaceRoutes==run.workspaceRoutes,
                       AgentSessionState.allowsStatus(current.status,run.status),
                       run.calls>=current.calls else {throw Failure.revisionConflict}
+                if current.workspace != run.workspace {
+                    guard let allowed=current.workspaceRoutes,let target=run.workspace,allowed.contains(target),
+                          current.status=="running",run.status=="running",
+                          let root=current.workers.first,MiataAgentRuntime.canSwitchWorkspace(current,worker:root.id),
+                          run.workspaceTests==nil,run.workspaceCommits==nil,run.workspaceDirty==nil else {throw Failure.revisionConflict}
+                    let previous=current.workspaceHistory ?? []
+                    let updated=run.workspaceHistory ?? []
+                    if let binding=current.workspace {
+                        guard updated.count==previous.count+1,Array(updated.dropLast())==previous,
+                              updated.last?.binding==binding,updated.last?.operationEnd==current.control?.operations.count,updated.last?.tests==(current.workspaceTests ?? [:]),
+                              updated.last?.commits==(current.workspaceCommits ?? [:]) else {throw Failure.revisionConflict}
+                    } else {guard previous==updated else {throw Failure.revisionConflict}}
+                } else if current.workspaceHistory != run.workspaceHistory {throw Failure.revisionConflict}
                 if current.status=="blocked",run.status=="interrupted" {
                     guard current.control?.blocker=="operation-reconciliation-required",run.control?.quiescent==true,
                           run.control?.blocker==nil else {throw Failure.revisionConflict}

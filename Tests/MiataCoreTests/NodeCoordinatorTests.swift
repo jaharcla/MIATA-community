@@ -2,6 +2,26 @@ import XCTest
 @testable import MiataCore
 
 final class NodeCoordinatorTests: XCTestCase {
+    func testEventDrivenClaimAndCompletionWake() async throws {
+        let dir=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer {try? FileManager.default.removeItem(at:dir)}
+        let coordinator=NodeCoordinator(store:KeychainCredentialStore(service:"test"),file:dir.appendingPathComponent("ledger.json"))
+        try await coordinator.heartbeat(NodeHeartbeat(id:"msi",capabilities:["test"],cpu:"",gpu:"",memoryBytes:0,storageBytes:0).report)
+        let waiting=Task {try await coordinator.claimWaiting("msi",seconds:5)}
+        try await Task.sleep(nanoseconds:30_000_000)
+        let start=Date()
+        let job=try await coordinator.submit(node:"msi",operation:"test")
+        let claimed=try await waiting.value
+        XCTAssertEqual(claimed?.id,job.id)
+        XCTAssertLessThan(Date().timeIntervalSince(start),1)
+        let previous=try XCTUnwrap(claimed)
+        let completion=Task {try await coordinator.waitForJob(job.id,previous:previous,seconds:5)}
+        try await Task.sleep(nanoseconds:30_000_000)
+        let finished=Date()
+        try await coordinator.finish(node:"msi",id:job.id,success:true,output:"ok")
+        try await completion.value
+        XCTAssertLessThan(Date().timeIntervalSince(finished),1)
+    }
     func testArtifactIsolationAndRecovery() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

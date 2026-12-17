@@ -28,7 +28,7 @@ struct MiataApp: App {
 
 @MainActor
 final class AppState: NSObject, ObservableObject, ASWebAuthenticationPresentationContextProviding {
-    @Published var mcpOAuthClientID = ""
+    @Published var mcpOAuthClientID = "138671260821-p3lvsl230lp6d63cto2dtmj84f0p6avb.apps.googleusercontent.com"
     @Published var mcpOAuthScopes = ""
     @Published var colabRefreshToken = ""
     @Published var colabClientSecret = ""
@@ -62,7 +62,9 @@ final class AppState: NSObject, ObservableObject, ASWebAuthenticationPresentatio
     func startMCPAuthorization() {
         guard !isMCPSigningIn else { return }
         let name = directMCPName
-        let client = mcpOAuthClientID.isEmpty ? nil : mcpOAuthClientID
+        let entered = mcpOAuthClientID.trimmingCharacters(in:.whitespacesAndNewlines)
+        let normalized = entered.hasPrefix("http://") ? String(entered.dropFirst(7)) : (entered.hasPrefix("https://") ? String(entered.dropFirst(8)) : entered)
+        let client = normalized.isEmpty ? nil : normalized
         let scopes = mcpOAuthScopes.split(separator: " ").map(String.init)
         isMCPSigningIn = true
         directMCPStatus = "Preparing OAuth"

@@ -86,6 +86,30 @@ public actor MemoryStore {
         }.prefix(limit).map { $0 }
     }
 
+    /// Retrieve explicitly tagged project identities, not arbitrary personal notes.
+    /// Alias matching is token-based to avoid substring collisions (e.g. StudyAI-4).
+    func projectContext(for goal: String, limit: Int = 6) throws -> [MemoryRecord] {
+        let words = Self.identityTokens(goal)
+        guard !words.isEmpty, limit > 0 else { return [] }
+        let generic: Set<String> = ["project", "entity-resolution", "identity", "workspace", "repo", "repository"]
+        let matches = try load().filter { record in
+            let tags = record.tags.map { $0.lowercased() }
+            guard tags.contains("project"), tags.contains("entity-resolution") else { return false }
+            return tags.filter { !generic.contains($0) }.contains { alias in
+                let parts = Self.identityTokens(alias)
+                guard !parts.isEmpty else { return false }
+                return words.indices.contains { i in
+                    i + parts.count <= words.count && Array(words[i..<(i + parts.count)]) == parts
+                }
+            }
+        }
+        return Array(matches.sorted { $0.updatedAt > $1.updatedAt }.prefix(min(limit, 6)))
+    }
+
+    private static func identityTokens(_ value: String) -> [String] {
+        value.lowercased().split { !$0.isLetter && !$0.isNumber && $0 != "-" && $0 != "_" }.map(String.init)
+    }
+
     private func load() throws -> [MemoryRecord] {
         guard FileManager.default.fileExists(atPath: fileURL.path) else { return [] }
         let data = try Data(contentsOf: fileURL)

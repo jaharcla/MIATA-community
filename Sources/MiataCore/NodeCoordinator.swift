@@ -82,6 +82,7 @@ actor NodeCoordinator {
     private let file: URL
     private let database: NodeSQLiteStore?
     private var snapshot: NodeSnapshot
+    private var changeWaiters:[UUID:AsyncStream<Void>.Continuation]=[:]
 
     init(store: KeychainCredentialStore, file: URL? = nil) {
         self.store = store
@@ -105,7 +106,42 @@ actor NodeCoordinator {
     private func persist(_ next: NodeSnapshot) throws {
         guard let database else { throw Failure.unavailable }
         try database.commit(previous:snapshot,next:next)
+        let changed = snapshot.jobs != next.jobs || snapshot.nodes != next.nodes
         snapshot = next
+        if changed {for waiter in changeWaiters.values {waiter.yield(())}}
+    }
+    /// Register before suspending so a durable submission cannot be lost between
+    /// the initial claim and the notification. Timeouts refresh authorization.
+    private func waitForChange(seconds:Double) async {
+        guard changeWaiters.count<128,seconds>0,!Task.isCancelled else {return}
+        let id=UUID()
+        let (stream,continuation)=AsyncStream<Void>.makeStream(bufferingPolicy:.bufferingNewest(1))
+        changeWaiters[id]=continuation
+        let timer=Task {
+            do {try await Task.sleep(nanoseconds:UInt64(min(15,seconds)*1_000_000_000))}
+            catch {return}
+            continuation.finish()
+        }
+        defer {timer.cancel();continuation.finish();changeWaiters.removeValue(forKey:id)}
+        for await _ in stream {break}
+    }
+    func claimWaiting(_ node:String,seconds:Double,token:String?=nil) async throws ->NodeJob? {
+        if let token {try authenticate(node,token:token)}
+        if let job=try claim(node) {return job}
+        let deadline=Date().addingTimeInterval(min(10,max(0,seconds)))
+        while Date()<deadline,!Task.isCancelled {
+            if changeWaiters.count>=128 {return nil}
+            await waitForChange(seconds:deadline.timeIntervalSinceNow)
+            try Task.checkCancellation()
+            if let token {try authenticate(node,token:token)}
+            if let job=try claim(node) {return job}
+        }
+        return nil
+    }
+    func waitForJob(_ id:String,previous:NodeJob,seconds:Double) async throws {
+        guard snapshot.jobs[id]==previous else {return}
+        await waitForChange(seconds:seconds)
+        try Task.checkCancellation()
     }
 
     func enroll(_ id: String) throws -> String {

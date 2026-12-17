@@ -17,6 +17,7 @@ struct AgentOperation:Codable,Sendable,Identifiable {
     let destination:String
     let startedAt:Date
     let replaySafe:Bool
+    var workspaceContext:String?=nil
     var fence:Int?=nil
     var expiresAt:Date?=nil
     var graph:UUID?=nil
@@ -48,7 +49,7 @@ struct AgentExecutionControl:Codable,Sendable {
     var tokenReservationLimit:Int?=nil
     var providerAttemptLimit:Int?=nil
     var blocker:String?
-    init(now:Date=Date(),minutes:Int=30,modelLimit:Int=3072,toolLimit:Int=1024,concurrencyLimit:Int=8,depthLimit:Int=3) {
+    init(now:Date=Date(),minutes:Int=120,modelLimit:Int=3072,toolLimit:Int=4096,concurrencyLimit:Int=8,depthLimit:Int=3) {
         startedAt=now;deadline=now.addingTimeInterval(Double(minutes*60))
         self.modelLimit=modelLimit;self.toolLimit=toolLimit;self.concurrencyLimit=concurrencyLimit;self.depthLimit=depthLimit
     }
@@ -58,8 +59,19 @@ struct AgentExecutionControl:Codable,Sendable {
     var quiescent:Bool {!pending && !uncertain && !unsettled}
     var inFlight:Int {operations.filter{$0.state == .dispatched}.count}
     static func hash(_ text:String)->String {SHA256.hash(data:Data(text.utf8)).map{String(format:"%02x",$0)}.joined()}
+    static func workspaceReadOnly(_ name:String)->Bool {
+        ["workspace_read","workspace_list","workspace_search","workspace_diff","workspace_icm"].contains(name)
+    }
+    static func batchSafe(_ name:String,arguments:[String:Any]?=nil)->Bool {
+        if name=="agent_mcp_call" {return arguments.map(AgentCapabilityPolicy.knownRead) ?? false}
+        return replaySafe(name) || workspaceReadOnly(name)
+    }
+    static func batchSafe(_ name:String,encodedArguments:String)->Bool {
+        let args=(try? JSONSerialization.jsonObject(with:Data(encodedArguments.utf8))) as? [String:Any]
+        return batchSafe(name,arguments:args)
+    }
     static func replaySafe(_ name:String)->Bool {
-        ["mmcp_sha256","mmcp_json_inspect","mmcp_text_stats","agent_skill_list","agent_skill_read"].contains(name)
+        AgentCapabilityPolicy.readOnly.contains(name) || ["mmcp_sha256","mmcp_json_inspect","mmcp_text_stats","agent_skill_list","agent_skill_read","agent_workspace_route_check"].contains(name)
     }
     mutating func restore() {
         for i in operations.indices {
@@ -136,16 +148,16 @@ struct AgentProviderAttempt:Codable,Sendable {
 }
 
 struct AgentExecutionBudget:Codable,Sendable {
-    var minutes:Int=30
+    var minutes:Int=120
     var modelCalls:Int=3072
-    var toolCalls:Int=1024
+    var toolCalls:Int=4096
     var concurrency:Int=8
     var delegationDepth:Int=3
     var providerAttempts:Int=3072
     var tokenReservationUnits:Int=8_000_000
     var valid:Bool {
-        (1...30).contains(minutes) && (1...3072).contains(modelCalls) &&
-        (1...1024).contains(toolCalls) && (1...8).contains(concurrency) &&
+        (1...120).contains(minutes) && (1...3072).contains(modelCalls) &&
+        (1...4096).contains(toolCalls) && (1...8).contains(concurrency) &&
         (0...3).contains(delegationDepth) && (1...3072).contains(providerAttempts) &&
         (8192...8_000_000).contains(tokenReservationUnits)
     }

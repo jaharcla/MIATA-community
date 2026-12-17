@@ -20,32 +20,93 @@ struct AgentProgramInstruction: Codable, Sendable {
     var offset: Int? = nil
     var calls:[AgentProgramCall]?=nil
 }
+struct AgentContextLookupMiss:Error,Sendable {
+    let requested:String
+}
+
 enum AgentContextProgram {
+    // Only read-oriented get may interpret a missing key as a literal workspace
+    // filename. Do not apply this fallback to mutation inputs or shared variables.
+    static func workspaceFile(_ source:String)->String? {
+        let path=source.trimmingCharacters(in:.whitespacesAndNewlines)
+        let parts=path.split(separator:"/",omittingEmptySubsequences:false)
+        guard path.utf8.count<=512,!parts.isEmpty,!path.contains("\\"),!path.contains(":"),
+              parts.allSatisfy({!$0.isEmpty && !$0.hasPrefix(".") && !$0.unicodeScalars.contains(where:{CharacterSet.controlCharacters.contains($0)})}),
+              parts.first != "shared",UUID(uuidString:String(parts.first ?? ""))==nil,
+              let last=parts.last,last.contains("."),!last.hasSuffix(".") else {return nil}
+        return path
+    }
+    static func missingNotice(_ miss:AgentContextLookupMiss,run:MiataAgentRun,worker:UUID)->String {
+        let keys=(run.variables ?? [:]).keys.filter{$0.hasPrefix(worker.uuidString+"/") || $0.hasPrefix("shared/")}.sorted().prefix(24)
+        let visible=keys.map{key in key.hasPrefix(worker.uuidString+"/") ? String(key.dropFirst(37)):key}
+        return "Context lookup returned no value for "+String(miss.requested.prefix(160))+". No value was fabricated and dependent instructions were not executed. Existing keys: "+(visible.isEmpty ? "(none)":visible.joined(separator:", "))+". Use a listed key, create it from evidence, or use workspace_read for files."
+    }
     static let instructionLimit=24
     static let valueLimit=262144
     static let stateLimit=2*1024*1024
     static func key(_ name:String,worker:UUID,write:Bool=false)throws->String {
+        let name=name.trimmingCharacters(in:.whitespacesAndNewlines)
         if ["ORIGINAL_GOAL","ACTIVE_GOAL","ACTIVE_GOAL_REVISION"].contains(name) {
             guard !write else {throw AgentStepFailure("immutable-goal-contract")}
             return name
         }
         let parts=name.split(separator:"/",omittingEmptySubsequences:false)
         func valid(_ part:Substring)->Bool {
-            !part.isEmpty && part.utf8.count<=64 && part.allSatisfy{$0.isASCII && ($0.isLetter || $0.isNumber || "-_".contains($0))}
+            !part.isEmpty && part != "." && part != ".." && part.utf8.count<=128 && part.allSatisfy{$0.isASCII && ($0.isLetter || $0.isNumber || "-_. ".contains($0))}
         }
-        if parts.count==1,valid(parts[0]) {return worker.uuidString+"/"+name}
-        if parts.count==2,valid(parts[1]) {
+        guard !parts.isEmpty,parts.count<=9,name.utf8.count<=550,parts.allSatisfy(valid) else {
+            throw AgentStepFailure("invalid-context-key")
+        }
+        if parts.count>=2 {
             if parts[0]=="shared" {return name}
-            if let owner=UUID(uuidString:String(parts[0])),!write || owner==worker {return owner.uuidString+"/"+parts[1]}
+            if let owner=UUID(uuidString:String(parts[0])) {
+                guard !write || owner==worker else {throw AgentStepFailure("invalid-context-key")}
+                return owner.uuidString+"/"+parts.dropFirst().joined(separator:"/")
+            }
         }
-        throw AgentStepFailure("invalid-context-key")
+        guard parts.count<=8,name.utf8.count<=512 else {throw AgentStepFailure("invalid-context-key")}
+        return worker.uuidString+"/"+name
+    }
+    static func validate(_ instructions:[AgentProgramInstruction],worker:UUID,allowedTools:[String])throws {
+        for (i,instruction) in instructions.enumerated() {
+            let op=instruction.op
+            if ["set","cas","copy","concat","tool"].contains(op) {
+                guard let key=instruction.key else {throw AgentStepFailure("program-key-required")}
+                _=try self.key(key,worker:worker,write:true)
+            } else if ["event","search","recipes"].contains(op),let key=instruction.key {
+                _=try self.key(key,worker:worker,write:true)
+            }
+            for source in instruction.sources ?? [] {_=try key(source,worker:worker)}
+            if let source=instruction.source,op != "list" {_=try key(source,worker:worker)}
+            switch op {
+            case "set","cas":guard instruction.value != nil,op != "cas" || instruction.equals != nil else {throw AgentStepFailure("program-value-required")}
+            case "get":guard let source=instruction.source ?? instruction.key else {throw AgentStepFailure("program-source-required")};_=try key(source,worker:worker)
+            case "copy":guard instruction.source != nil else {throw AgentStepFailure("program-source-required")}
+            case "concat":guard let sources=instruction.sources,!sources.isEmpty,sources.count<=16 else {throw AgentStepFailure("program-source-required")}
+            case "event":guard let sequence=instruction.sequence,sequence>0 else {throw AgentStepFailure("program-event-required")}
+            case "search":guard let value=instruction.value,!value.isEmpty else {throw AgentStepFailure("program-query-required")}
+            case "if_equal":guard instruction.source != nil,instruction.equals != nil,let skip=instruction.skip,skip>=0,skip<=instructions.count-i-1 else {throw AgentStepFailure("program-condition-invalid")}
+            case "tool":guard let name=instruction.tool,allowedTools.contains(name) else {throw AgentStepFailure("program-tool-not-approved")}
+            case "batch":
+                guard let calls=instruction.calls,!calls.isEmpty,calls.count<=32 else {throw AgentStepFailure("invalid-batch")}
+                var keys=Set<String>()
+                for call in calls {
+                    guard allowedTools.contains(call.tool) else {throw AgentStepFailure("program-tool-not-approved")}
+                    let destination=try key(call.key,worker:worker,write:true)
+                    guard keys.insert(destination).inserted else {throw AgentStepFailure("invalid-batch-duplicate-key")}
+                    if let source=call.source {_=try key(source,worker:worker)}
+                }
+            case "list","recipes":break
+            default:throw AgentStepFailure("invalid-program-operation")
+            }
+        }
     }
     static func value(_ name:String,run:MiataAgentRun,worker:UUID)throws->String {
         let resolved=try key(name,worker:worker)
         if resolved=="ORIGINAL_GOAL" {return run.prompt}
         if resolved=="ACTIVE_GOAL" {return run.activeGoal}
         if resolved=="ACTIVE_GOAL_REVISION" {return String(run.control?.goalRevision ?? 1)}
-        guard let value=run.variables?[resolved] else {throw AgentStepFailure("context-key-not-found")}
+        guard let value=run.variables?[resolved] else {throw AgentContextLookupMiss(requested:name)}
         return value
     }
     static func set(_ name:String,value:String,run:inout MiataAgentRun,worker:UUID)throws {
@@ -61,7 +122,67 @@ enum AgentContextProgram {
         let bytes=Array(value.utf8)
         return String(decoding:bytes.dropFirst(offset).prefix(limit),as:UTF8.self)
     }
-    static func projection(_ run:MiataAgentRun,worker:MiataAgentWorker)->[String:String] {
+    // Hierarchy is derived from persistent canonical paths; journal events are
+    // referenced by sequence rather than copied into memory. No extra model call.
+    static func treeIndex(variables:[String:String],facts:[MiataAgentFact],worker:UUID,budget:Int=4000)->String {
+        let own=worker.uuidString+"/"
+        let keys=variables.keys.sorted { lhs,rhs in
+            func rank(_ key:String)->Int {key.hasPrefix(own) ? 0 : key.hasPrefix("shared/") ? 1 : 2}
+            return rank(lhs)==rank(rhs) ? lhs<rhs : rank(lhs)<rank(rhs)
+        }
+        var branches=Set<String>(),lines=[String](),used=0
+        func append(_ line:String)->Bool {
+            let count=line.utf8.count+1
+            guard used+count<=budget else {return false}
+            lines.append(line);used+=count;return true
+        }
+        // Reserve space for recent immutable evidence references.
+        let variableBudget=max(0,budget*2/3)
+        for key in keys {
+            if used>=variableBudget {break}
+            let parts=key.split(separator:"/")
+            if parts.count>1 {
+                for depth in 1..<parts.count {
+                    let branch=parts.prefix(depth).joined(separator:"/")
+                    if branches.insert(branch).inserted {
+                        if !append("branch "+branch+"/") {break}
+                    }
+                }
+            }
+            if !append("var "+key+" ("+String(variables[key]?.utf8.count ?? 0)+" bytes)") {break}
+        }
+        // Evidence automatically organizes by worker and event kind.
+        let relevant=facts.filter{$0.worker==worker && ($0.kind.contains("result") || $0.kind.contains("review") || $0.kind.contains("test") || $0.kind.contains("failure") || $0.kind=="workspace_selected" || $0.kind=="workspace_published")}.reversed()
+        var evidenceBranches=Set<String>()
+        for fact in relevant {
+            let branch="evidence/"+fact.worker.uuidString+"/"+fact.kind
+            if evidenceBranches.insert(branch).inserted && !append("branch "+branch+"/") {break}
+            var reference="event "+branch+"/"+String(fact.sequence)+" (#"+String(fact.sequence)+")"
+            // Label immutable read receipts by their actual path and offset. The
+            // archive is historical evidence, never an assertion of current contents.
+            if let receipt=(try? JSONSerialization.jsonObject(with:Data(fact.value.utf8))) as? [String:Any],
+               let path=receipt["path"] as? String,receipt["text"] is String,
+               let offset=receipt["offset"] as? Int {
+                let safePath=String(path.unicodeScalars.filter{!CharacterSet.controlCharacters.contains($0)}.prefix(140).map(String.init).joined())
+                reference += " [archived read "+safePath+" @"+String(offset)+"]"
+            }
+            if !append(reference) {break}
+        }
+        return lines.joined(separator:"\n")
+    }
+    static func listedKeys(_ run:MiataAgentRun,worker:UUID,scope:String?)throws->[String] {
+        let keys=(run.variables ?? [:]).keys.sorted()
+        guard let scope,!scope.isEmpty else {
+            return ["ORIGINAL_GOAL","ACTIVE_GOAL","ACTIVE_GOAL_REVISION"]+keys
+        }
+        let trimmed=scope.hasSuffix("/") ? String(scope.dropLast()) : scope
+        let prefix:String
+        if trimmed=="shared" {prefix="shared"}
+        else if let owner=UUID(uuidString:trimmed) {prefix=owner.uuidString}
+        else {prefix=try key(trimmed,worker:worker)}
+        return keys.filter{$0==prefix || $0.hasPrefix(prefix+"/")}
+    }
+    static func projection(_ run:MiataAgentRun,worker:MiataAgentWorker,treeEnabled:Bool=true)->[String:String] {
         let own=worker.id.uuidString+"/"
         let words:[String]=worker.objective.lowercased().split(whereSeparator:{!$0.isLetter && !$0.isNumber}).filter{$0.count>=3}.map{String($0)}
         var ranked:[(String,String,Int)]=[]
@@ -79,10 +200,10 @@ enum AgentContextProgram {
             return a.2>b.2
         }
         var result:[String:String]=[:];var bytes=0
-        for (key,value,_) in ranked.prefix(32) {
-            let preview=String(decoding:value.utf8.prefix(800),as:UTF8.self)
+        for (key,value,_) in ranked.prefix(treeEnabled ? 24 : 32) {
+            let preview=String(decoding:value.utf8.prefix(treeEnabled ? 500 : 800),as:UTF8.self)
             bytes+=key.utf8.count+preview.utf8.count
-            if bytes>9000 {break}
+            if bytes>(treeEnabled ? 5000 : 9000) {break}
             result[key]=preview
         }
         return result
