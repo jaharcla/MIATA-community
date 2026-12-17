@@ -40,3 +40,7 @@ Open an issue to introduce yourself, suggest an integration, discuss the archite
 This is the public community and development-update repository. A sanitized native MIATA source preview is now available in this repository. See [source release notes](SOURCE-RELEASE.md) for configuration, limitations and licensing status. No signed public build is available yet.
 
 Built by [jaharcla](https://github.com/jaharcla).
+
+## HOTWIRE companion app
+
+Browse the [public HOTWIRE native iOS source preview](https://github.com/jaharcla/HOTWIRE-community). HOTWIRE manages MIATA from your main phone. Both repositories are development snapshots; see their configuration and licensing notes.
