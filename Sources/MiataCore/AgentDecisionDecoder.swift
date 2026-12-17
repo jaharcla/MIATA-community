@@ -1,0 +1,102 @@
+import Foundation
+
+/// Stable, credential-free error codes. Never persist raw provider replies.
+struct AgentStepFailure: Error, Sendable {
+    let code: String
+    init(_ code: String) { self.code=code }
+    static func safeCode(_ error: Error) -> String {
+        if let e=error as? Self {return e.code}
+        if let e=error as? MiataAgentRuntime.Failure {
+            switch e {
+            case .invalid:return "invalid-agent-action"
+            case .busy:return "agent-capacity-unavailable"
+            case .missing:return "checkpoint-missing"
+            case .corrupt:return "checkpoint-corrupt"
+            case .budget:return "agent-budget-exhausted"
+            case .interrupted:return "agent-interrupted"
+            }
+        }
+        if error is CancellationError {return "cancelled"}
+        if error is DecodingError {return "invalid-decision-schema"}
+        return "execution-failed"
+    }
+}
+
+enum AgentDecisionDecoder {
+    private static let workerKinds:Set<String>=["complete","progress","swarm","problem","tool","remember","recall","program","graph"]
+    static func decode(_ data:Data,review:Bool,allowedTools:[String]) throws -> MiataAgentDecision {
+        guard data.count<=1048576,
+              let envelope=(try? JSONSerialization.jsonObject(with:data)) as? [String:Any],
+              let choice=(envelope["choices"] as? [[String:Any]])?.first,
+              let message=choice["message"] as? [String:Any] else {throw AgentStepFailure("invalid-model-envelope")}
+        if choice["finish_reason"] as? String == "length" {throw AgentStepFailure("model-output-truncated")}
+        let content:String
+        if let text=message["content"] as? String {content=text}
+        else if let parts=message["content"] as? [[String:Any]] {
+            content=parts.filter{($0["type"] as? String)=="text"}.compactMap{$0["text"] as? String}.joined(separator:"\n")
+        } else {throw AgentStepFailure("model-content-missing")}
+        var text=content.trimmingCharacters(in:.whitespacesAndNewlines)
+        // Some reasoning models prepend a single explicit thinking block.
+        if text.hasPrefix("<think>"),let end=text.range(of:"</think>") {
+            text=String(text[end.upperBound...]).trimmingCharacters(in:.whitespacesAndNewlines)
+        }
+        if text.hasPrefix("```") {
+            let lines=text.components(separatedBy:.newlines)
+            guard lines.count>=3,["```","```json"].contains(lines[0].trimmingCharacters(in:.whitespaces).lowercased()),
+                  lines.last?.trimmingCharacters(in:.whitespaces)=="```" else {throw AgentStepFailure("invalid-decision-fence")}
+            text=lines.dropFirst().dropLast().joined(separator:"\n")
+        }
+        guard !text.isEmpty else {throw AgentStepFailure("model-content-empty")}
+        guard text.utf8.count<=32768,
+              var object=(try? JSONSerialization.jsonObject(with:Data(text.utf8))) as? [String:Any],
+              let rawKind=object["kind"] as? String else {throw AgentStepFailure("invalid-decision-json")}
+        let kind=rawKind.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
+        guard (review ? Set(["accept","reject"]):workerKinds).contains(kind) else {throw AgentStepFailure("invalid-decision-kind")}
+        object["kind"]=kind
+        if kind=="tool" {
+            guard let name=object["tool"] as? String,allowedTools.contains(name) else {throw AgentStepFailure("tool-not-approved")}
+            if let args=object["arguments"] as? [String:Any] {
+                object["arguments"]=String(decoding:try JSONSerialization.data(withJSONObject:args,options:[.sortedKeys]),as:UTF8.self)
+            }
+            guard let args=object["arguments"] as? String,args.utf8.count<=8192,
+                  (try? JSONSerialization.jsonObject(with:Data(args.utf8))) is [String:Any] else {throw AgentStepFailure("invalid-tool-arguments")}
+            if object["message"]==nil || object["message"] is NSNull {object["message"]="Call approved tool"}
+        }
+        if kind=="graph" {
+            guard var nodes=object["graph"] as? [[String:Any]],!nodes.isEmpty,nodes.count<=64 else {throw AgentStepFailure("invalid-operation-graph")}
+            for i in nodes.indices {
+                if let args=nodes[i]["arguments"] as? [String:Any] {
+                    nodes[i]["arguments"]=String(decoding:try JSONSerialization.data(withJSONObject:args,options:[.sortedKeys]),as:UTF8.self)
+                }
+            }
+            object["graph"]=nodes
+        }
+        if kind=="program" {
+            var raw:Any?=object["program"] ?? object["instructions"]
+            if let string=raw as? String,string.utf8.count<=32768 {raw=try? JSONSerialization.jsonObject(with:Data(string.utf8))}
+            if let wrapper=raw as? [String:Any] {raw=wrapper["instructions"] ?? wrapper["steps"]}
+            guard var instructions=raw as? [[String:Any]],!instructions.isEmpty,
+                  instructions.count<=AgentContextProgram.instructionLimit else {throw AgentStepFailure("invalid-program")}
+            for i in instructions.indices {
+                if let args=instructions[i]["arguments"] as? [String:Any] {
+                    instructions[i]["arguments"]=String(decoding:try JSONSerialization.data(withJSONObject:args,options:[.sortedKeys]),as:UTF8.self)
+                }
+                if var calls=instructions[i]["calls"] as? [[String:Any]] {
+                    guard calls.count<=32 else {throw AgentStepFailure("invalid-batch")}
+                    for j in calls.indices {
+                        if let args=calls[j]["arguments"] as? [String:Any] {
+                            calls[j]["arguments"]=String(decoding:try JSONSerialization.data(withJSONObject:args,options:[.sortedKeys]),as:UTF8.self)
+                        }
+                    }
+                    instructions[i]["calls"]=calls
+                }
+            }
+            object["program"]=instructions
+        }
+        guard let explanation=object["message"] as? String,!explanation.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else {
+            throw AgentStepFailure("decision-message-missing")
+        }
+        do {return try JSONDecoder().decode(MiataAgentDecision.self,from:JSONSerialization.data(withJSONObject:object))}
+        catch {throw AgentStepFailure("invalid-decision-schema")}
+    }
+}

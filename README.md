@@ -37,6 +37,6 @@ I'm looking for developers and testers interested in:
 
 Open an issue to introduce yourself, suggest an integration, discuss the architecture or volunteer to test. Please do not post credentials or private endpoints.
 
-This is the public community and development-update repository. The application source repositories are currently private; no installable public build or open-source license is being announced here. I'll share release details and contribution access when ready.
+This is the public community and development-update repository. A sanitized native MIATA source preview is now available in this repository. See [source release notes](SOURCE-RELEASE.md) for configuration, limitations and licensing status. No signed public build is available yet.
 
 Built by [jaharcla](https://github.com/jaharcla).
