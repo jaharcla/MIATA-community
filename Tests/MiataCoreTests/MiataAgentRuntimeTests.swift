@@ -29,6 +29,28 @@ final class MiataAgentRuntimeTests: XCTestCase {
         XCTAssertEqual(done.workers[0].attempts,0)
         XCTAssertNil(done.workspace)
     }
+    func testUnavailableWorkspaceRouteIsRecoverableWithoutRepeatingSelection() async throws {
+        let dir=fixture();defer{try? FileManager.default.removeItem(at:dir)}
+        let rt=MiataAgentRuntime(directory:dir)
+        let route=MiataAgentWorkspaceBinding(node:"offline-node",context:"alpha")
+        let run=try await rt.create(prompt:"Inspect alpha",route:"miata/auto",tools:["safe"],workspaceRoutes:[route])
+        try await rt.launch(run.id,decide:{r,w in
+            if w.steps==1 {return .init(kind:"switch_workspace",message:"Select alpha",key:"alpha")}
+            XCTAssertNil(r.workspace)
+            XCTAssertEqual(w.attempts,0)
+            XCTAssertEqual(r.control?.recoveryCount,0)
+            XCTAssertTrue(r.journal?.contains(where:{$0.kind=="workspace_selection_unavailable" && $0.value.contains("workspace-node-unavailable")})==true)
+            return .init(kind:"complete",message:"Continue without the unavailable workspace")
+        },call:{_,_,name,_ in
+            XCTAssertEqual(name,"agent_workspace_route_check")
+            throw AgentPreflightRejection("workspace-node-unavailable")
+        })
+        let done=try await wait(rt,run.id)
+        XCTAssertEqual(done.status,"complete")
+        XCTAssertNil(done.workspace)
+        XCTAssertEqual(done.workers[0].attempts,0)
+        XCTAssertEqual(done.control?.recoveryCount,0)
+    }
     func testConversationFollowupPersistsPriorResultWithoutInheritingToolGrants() async throws {
         let dir=fixture();defer{try? FileManager.default.removeItem(at:dir)}
         let rt=MiataAgentRuntime(directory:dir)

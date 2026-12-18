@@ -384,7 +384,8 @@ actor MiataAgentRuntime {
         guard attempts.count<(control.providerAttemptLimit ?? control.modelLimit),
               (control.reservedTokenUnits ?? 0)<=limit-reservation else {
             control.blocker="provider-attempt-or-token-reservation-budget-exhausted"
-            run.control=control;try save(run);throw Failure.budget
+            run.control=control;try save(run)
+            throw AgentStepFailure("provider-attempt-or-token-reservation-budget-exhausted")
         }
         attempts.append(.init(id:UUID(),worker:worker,route:route,goalRevision:goalRevision,reservation:reservation,at:Date()))
         control.providerAttempts=attempts
@@ -903,7 +904,19 @@ actor MiataAgentRuntime {
             }
             try save(r)
             let args=String(decoding:try JSONEncoder().encode(next),as:UTF8.self)
-            _=try await call(r,r.workers[i],"agent_workspace_route_check",args)
+            do {_=try await call(r,r.workers[i],"agent_workspace_route_check",args)}
+            catch {
+                guard !Task.isCancelled,!(error is CancellationError),
+                      AgentStepFailure.safeCode(error) != "agent-interrupted" else {throw error}
+                guard var fresh=runs[id],fresh.status=="running",
+                      let j=fresh.workers.firstIndex(where:{$0.id==worker}) else {throw Failure.interrupted}
+                let reason=AgentStepFailure.safeCode(error)
+                let notice="Workspace route "+next.context+" is unavailable ("+reason+"). No workspace was switched. Do not retry this route in this run; select another listed route or discover a matching authorized executor."
+                try journal("workspace_selection_unavailable",notice,worker:worker,in:&fresh)
+                note(notice,&fresh.workers[j])
+                fresh.workers[j].phase="ready"
+                try save(fresh);return
+            }
             guard var fresh=runs[id],fresh.status=="running",let j=fresh.workers.firstIndex(where:{$0.id==worker}),
                   fresh.workspace==r.workspace,Self.canSwitchWorkspace(fresh,worker:worker) else {throw Failure.interrupted}
             if let previous=fresh.workspace {

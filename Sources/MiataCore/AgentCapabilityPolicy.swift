@@ -41,6 +41,10 @@ enum AgentCapabilityPolicy {
         guard let server=args["server"] as? String,let tool=args["tool"] as? String else {return false}
         return (server=="colab" || server=="kaggle") && mode(server:server,tool:tool,schema:[:],cloud:false)=="read"
     }
+    static func readFailure(server:String,tool:String,code:String)->[String:Any] {
+        ["isError":true,"server":server,"tool":tool,"error":code,
+         "hint":"Do not repeat this exact request. Try another approved source or report that this result is unavailable."]
+    }
     static func compact(_ descriptor:[String:Any])->[String:Any] {
         let schema=descriptor["inputSchema"] as? [String:Any] ?? [:]
         let properties=schema["properties"] as? [String:Any] ?? [:]

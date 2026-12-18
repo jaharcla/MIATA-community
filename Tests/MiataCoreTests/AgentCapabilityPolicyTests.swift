@@ -73,4 +73,13 @@ final class AgentCapabilityPolicyTests:XCTestCase {
         XCTAssertFalse(AgentExecutionControl.batchSafe("agent_mcp_call",arguments:["server":"kaggle","tool":"save_notebook","arguments":[:]]))
         XCTAssertFalse(AgentExecutionControl.batchSafe("agent_mcp_call"))
     }
+    func testReadFailuresAreActionableWithoutExposingUpstreamDetails() {
+        let failure=AgentCapabilityPolicy.readFailure(server:"colab",tool:"list_runtimes",code:"upstream-read-unavailable")
+        XCTAssertEqual(failure["isError"] as? Bool,true)
+        XCTAssertEqual(failure["server"] as? String,"colab")
+        XCTAssertEqual(failure["tool"] as? String,"list_runtimes")
+        XCTAssertEqual(failure["error"] as? String,"upstream-read-unavailable")
+        XCTAssertTrue((failure["hint"] as? String)?.contains("Do not repeat") == true)
+        XCTAssertNil(failure["details"])
+    }
 }
