@@ -33,3 +33,23 @@ In Server, inspect the listener address and access token. Keep MIATA open. From 
 ## Troubleshooting and limitations
 
 If the build fails, record your Xcode and Swift versions and first compiler error. If a client cannot connect, confirm MIATA is open, its listener is active, the network path works and the credentials are valid. Cloud integrations may need additional services or OAuth registration. iOS suspension can interrupt hosting. No signed public IPA, App Store release or TestFlight release is confirmed.
+
+## Native agent execution and recovery
+
+The native agent loop runs locally as an on-device scheduler and persists run state,
+worker identity, variables, operation receipts and verification evidence in the
+SQLite-backed agent store. A run can be restored after interruption, but execution
+is not replayed silently: dispatched operations become failed or uncertain and
+require reconciliation before dependent work continues.
+
+Tool calls are dispatched only to registered, policy-approved destinations. A
+missing or stale node capability produces a named blocker, while successful and
+uncertain operations remain distinguishable in the run ledger. Retries and review
+attempts are bounded, and completion requires resolved work plus any required
+workspace tests, independent audit or reviewer evidence.
+
+This is a development preview. It does not provision Codespaces, Colab, Kaggle or
+other external infrastructure, and it does not claim a cloud result as complete
+when an operation was interrupted or its receipt cannot be verified. External
+integrations still require the configured accounts, OAuth registrations, grants
+and services described for each provider.

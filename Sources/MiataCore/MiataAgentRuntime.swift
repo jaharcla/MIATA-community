@@ -461,7 +461,11 @@ actor MiataAgentRuntime {
         }
         let canonical=String(decoding:try JSONSerialization.data(withJSONObject:normalized,options:[.sortedKeys]),as:UTF8.self)
         let digest=AgentExecutionControl.hash(canonical)
-        let safe=AgentExecutionControl.replaySafe(tool) || (tool=="agent_mcp_call" && AgentCapabilityPolicy.knownRead(object)) || (run.workspace != nil && AgentExecutionControl.workspaceReadOnly(tool))
+        var safe=AgentExecutionControl.replaySafe(tool) || (tool=="agent_mcp_call" && AgentCapabilityPolicy.knownRead(object)) || (run.workspace != nil && AgentExecutionControl.workspaceReadOnly(tool))
+        if tool=="agent_node_call",let operation=object["operation"] as? String,
+           AgentCapabilityPolicy.nodeScope(operation) == "work-files:read" {
+            safe=true
+        }
         // A Kaggle save creates AND runs the private per-run notebook.
         if ["agent_mcp_call","agent_cloud_compute"].contains(tool),
            object["server"] as? String=="kaggle",object["tool"] as? String=="save_notebook" {
@@ -522,8 +526,14 @@ actor MiataAgentRuntime {
             try save(run)
             return value
         }
+        var dispatchDestination = run.workspace?.destination(for:tool) ?? (tool.hasPrefix("workspace_") ? "unbound":"miata-gateway")
+        if tool=="agent_node_call",let requested=(try? JSONSerialization.jsonObject(with:Data(args.utf8))) as? [String:Any],
+           let requestedNode=requested["node"] as? String,!requestedNode.isEmpty,requestedNode.utf8.count<=64,
+           requestedNode.allSatisfy({$0.isASCII && ($0.isLetter || $0.isNumber || "-_".contains($0))}) {
+            dispatchDestination=requestedNode
+        }
         var op=AgentOperation(id:UUID(),worker:worker,tool:tool,argumentDigest:digest,goalRevision:control.goalRevision,
-                              destination:run.workspace?.destination(for:tool) ?? (tool.hasPrefix("workspace_") ? "unbound":"miata-gateway"),
+                              destination:dispatchDestination,
                               startedAt:Date(),replaySafe:safe)
         if let graph,let node {
             guard safe,var graphs=control.graphs,let g=graphs.firstIndex(where:{$0.id==graph && $0.worker==worker && $0.goalRevision==control.goalRevision}),
@@ -543,7 +553,11 @@ actor MiataAgentRuntime {
         try save(run)
         let result:String
         do {
-            result=try await call(run,w,tool,args)
+            let remaining=max(1,min(90,Int(control.deadline.timeIntervalSinceNow)))
+            let snapshotRun=run
+            result=try await Self.callWithTimeout(seconds:remaining) {
+                try await call(snapshotRun,w,tool,args)
+            }
         } catch {
             if var fresh=runs[id],var c=fresh.control,let i=c.operations.firstIndex(where:{$0.id==op.id}) {
                 let knownRejected=error is AgentPreflightRejection
@@ -1510,6 +1524,89 @@ actor MiataAgentRuntime {
                 }
             } catch {try? interruptActive()}
             group.cancelAll()
+        }
+    }
+
+    /// Races an async tool call against a wall-clock timeout without waiting for a non-cooperative task to exit.
+    static func callWithTimeout(
+        seconds: Int,
+        operation: @escaping @Sendable () async throws -> String
+    ) async throws -> String {
+        final class OnceState: @unchecked Sendable {
+            private let lock = NSLock()
+            private var continuation: CheckedContinuation<String, any Error>?
+            private var pendingResult: Result<String, any Error>?
+            private var timeoutTask: Task<Void, any Error>?
+            private var completed = false
+
+            func setTimeoutTask(_ task: Task<Void, any Error>) {
+                lock.lock()
+                if completed {
+                    lock.unlock()
+                    task.cancel()
+                    return
+                }
+                timeoutTask = task
+                lock.unlock()
+            }
+
+            func install(_ continuation: CheckedContinuation<String, any Error>) {
+                lock.lock()
+                if let pending = pendingResult {
+                    pendingResult = nil
+                    lock.unlock()
+                    continuation.resume(with: pending)
+                    return
+                }
+                self.continuation = continuation
+                lock.unlock()
+            }
+
+            func resume(with result: Result<String, any Error>) -> Bool {
+                lock.lock()
+                if completed {
+                    lock.unlock()
+                    return false
+                }
+                completed = true
+                let cont = continuation
+                continuation = nil
+                let timer = timeoutTask
+                timeoutTask = nil
+                if cont == nil {
+                    pendingResult = result
+                }
+                lock.unlock()
+                timer?.cancel()
+                cont?.resume(with: result)
+                return true
+            }
+        }
+
+        let state = OnceState()
+        let callTask = Task {
+            do {
+                let value = try await operation()
+                _ = state.resume(with: .success(value))
+            } catch {
+                _ = state.resume(with: .failure(error))
+            }
+        }
+        let timer = Task {
+            try await Task.sleep(nanoseconds: UInt64(max(1, seconds)) * 1_000_000_000)
+            if state.resume(with: .failure(AgentStepFailure("operation-wall-clock-timeout"))) {
+                callTask.cancel()
+            }
+        }
+        state.setTimeoutTask(timer)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                state.install(continuation)
+            }
+        } onCancel: {
+            if state.resume(with: .failure(CancellationError())) {
+                callTask.cancel()
+            }
         }
     }
 }

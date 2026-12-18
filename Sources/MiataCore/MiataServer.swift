@@ -3668,8 +3668,9 @@ extension MiataServer {
                   let permission=AgentCapabilityPolicy.nodeScope(op) else {throw AgentPreflightRejection("node-operation-not-enrolled")}
             try scope(permission)
             let snapshot=await nodes.view()
-            guard snapshot.nodes[node]?.capabilities.contains(op)==true,
-                  let operation=run.control?.operations.last(where:{$0.worker==worker.id && $0.tool==name && $0.state == .dispatched}) else {throw AgentPreflightRejection("node-operation-unavailable")}
+            guard let report=snapshot.nodes[node],report.capabilities.contains(op) else {throw AgentPreflightRejection("node-operation-unavailable")}
+            guard report.draining != true,Date().timeIntervalSince(report.updatedAt)<120 else {throw AgentPreflightRejection("node-offline-or-draining")}
+            guard let operation=run.control?.operations.last(where:{$0.worker==worker.id && $0.tool==name && $0.state == .dispatched && $0.goalRevision==run.control?.goalRevision && $0.destination==node}) else {throw AgentPreflightRejection("node-operation-unavailable")}
             let params=input["parameters"] as? [String:Any] ?? [:]
             var arguments:[String:String]=[:]
             for (key,value) in params {
@@ -3686,8 +3687,10 @@ extension MiataServer {
             return try encoded(["id":job.id,"state":job.state,"operation":op,"node":node,"next":"Call agent_node_job until terminal; submission is not completion."])
         case "agent_node_job":
             guard let id=input["id"] as? String,let uuid=UUID(uuidString:id),
-                  run.control?.operations.contains(where:{$0.id==uuid && $0.tool=="agent_node_call"})==true,
-                  let job=await nodes.view().jobs[id],let permission=AgentCapabilityPolicy.nodeScope(job.operation) else {throw AgentPreflightRejection("node-job-not-owned-by-run")}
+                  let operation=run.control?.operations.first(where:{$0.id==uuid && $0.tool=="agent_node_call"}),
+                  operation.goalRevision==run.control?.goalRevision,
+                  let job=await nodes.view().jobs[id],operation.destination==job.node,
+                  let permission=AgentCapabilityPolicy.nodeScope(job.operation) else {throw AgentPreflightRejection("node-job-not-owned-by-run")}
             try scope(permission)
             return try encoded(["id":job.id,"state":job.state,"output":String((job.output ?? "").prefix(12000))])
 

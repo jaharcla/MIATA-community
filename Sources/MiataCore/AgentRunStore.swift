@@ -108,6 +108,18 @@ final class AgentRunStore {
                       current.workspaceRoutes==run.workspaceRoutes,
                       AgentSessionState.allowsStatus(current.status,run.status),
                       run.calls>=current.calls else {throw Failure.revisionConflict}
+                let workerIDs=Set(run.workers.map(\.id))
+                let historicalWorkerIDs=Set((run.goalHistory ?? []).flatMap{$0.workers.map(\.id)})
+                guard workerIDs.count==run.workers.count,
+                      run.workers.allSatisfy({$0.objective.utf8.count<=8192}),
+                      workerIDs.count<=MiataAgentRuntime.workerLimit,
+                      run.control.map({control in
+                          control.operations.allSatisfy({op in
+                              if op.goalRevision==control.goalRevision {return workerIDs.contains(op.worker)}
+                              return op.goalRevision<control.goalRevision && (workerIDs.contains(op.worker) || historicalWorkerIDs.contains(op.worker))
+                          })
+                      }) ?? true,
+                      Set(run.control?.operations.map(\.id) ?? []).count==(run.control?.operations.count ?? 0) else {throw Failure.revisionConflict}
                 if current.workspace != run.workspace {
                     guard let allowed=current.workspaceRoutes,let target=run.workspace,allowed.contains(target),
                           current.status=="running",run.status=="running",

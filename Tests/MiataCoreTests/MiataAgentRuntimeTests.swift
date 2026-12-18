@@ -11,6 +11,31 @@ final class MiataAgentRuntimeTests: XCTestCase {
         }
         throw MiataAgentRuntime.Failure.interrupted
     }
+    func testNodeCapabilityDispatchPersistsRunScopedDestination() async throws {
+        let dir=fixture();defer{try? FileManager.default.removeItem(at:dir)}
+        let rt=MiataAgentRuntime(directory:dir)
+        let run=try await rt.create(prompt:"Inspect registered node",route:"miata/auto",tools:["agent_node_call"])
+        try await rt.launch(run.id,decide:{r,w in
+            if w.steps==1 {
+                return .init(kind:"tool",message:"Call matching node",tool:"agent_node_call",
+                             arguments:#"{"node":"msi-raider","operation":"system.info","parameters":{}}"#)
+            }
+            XCTAssertEqual(r.control?.operations.first?.destination,"msi-raider")
+            XCTAssertEqual(r.control?.operations.first?.goalRevision,r.control?.goalRevision)
+            XCTAssertEqual(r.control?.operations.first?.worker,w.id)
+            return .init(kind:"complete",message:"Node result received")
+        },call:{r,w,name,args in
+            let operation=try XCTUnwrap(r.control?.operations.first(where:{$0.worker==w.id && $0.tool==name}))
+            XCTAssertEqual(operation.destination,"msi-raider")
+            XCTAssertTrue(args.contains("system.info"))
+            return #"{"id":"fixture","state":"succeeded"}"#
+        })
+        let done=try await wait(rt,run.id)
+        XCTAssertEqual(done.status,"complete")
+        let restored=try await MiataAgentRuntime(directory:dir).snapshot(run.id)
+        XCTAssertEqual(restored.control?.operations.first?.destination,"msi-raider")
+        XCTAssertEqual(restored.control?.operations.first?.goalRevision,restored.control?.goalRevision)
+    }
     func testUnavailableWorkspaceSelectionDoesNotSpendWorkerRecoveryBudget() async throws {
         let dir=fixture();defer{try? FileManager.default.removeItem(at:dir)}
         let rt=MiataAgentRuntime(directory:dir)
@@ -935,5 +960,60 @@ final class MiataAgentRuntimeTests: XCTestCase {
         XCTAssertFalse(done.journal?.contains(where:{$0.value.contains("agent-budget-exhausted")})==true)
         XCTAssertEqual(done.control?.operations.count,1)
     }
+    func testRestoredRunRetainsVariablesGoalAndWorkspaceBinding() async throws {
+        let dir=fixture();defer{try? FileManager.default.removeItem(at:dir)}
+        let rt=MiataAgentRuntime(directory:dir)
+        let run=try await rt.create(prompt:"Keep original goal",route:"miata/auto",tools:[],workspace:.init(node:"msi-raider",context:"miata-core"))
+        try await rt.launch(run.id,decide:{r,w in
+            if w.steps==1 {return .init(kind:"remember",message:"persisted-value",key:"checkpoint/token")}
+            XCTAssertEqual(r.variables?[w.id.uuidString+"/checkpoint/token"],"persisted-value")
+            return .init(kind:"complete",message:"Saved")
+        },call:{_,_,_,_ in ""})
+        let done=try await wait(rt,run.id)
+        XCTAssertEqual(done.status,"complete")
+        let restored=try await MiataAgentRuntime(directory:dir).snapshot(run.id)
+        XCTAssertEqual(restored.prompt,"Keep original goal")
+        XCTAssertEqual(restored.control?.goalRevision,done.control?.goalRevision)
+        XCTAssertEqual(restored.workspace?.node,"msi-raider")
+        XCTAssertEqual(restored.workspace?.context,"miata-core")
+        XCTAssertEqual(restored.variables?[run.workers[0].id.uuidString+"/checkpoint/token"],"persisted-value")
+    }
+    func testMissingNodeCapabilityRejectionDoesNotBecomeUncertain() async throws {
+        let dir=fixture();defer{try? FileManager.default.removeItem(at:dir)}
+        let rt=MiataAgentRuntime(directory:dir)
+        let run=try await rt.create(prompt:"Run remote command",route:"miata/auto",tools:["agent_node_call"])
+        try await rt.launch(run.id,decide:{r,w in
+            if w.steps==1 {
+                return .init(kind:"tool",message:"Call missing capability",tool:"agent_node_call",
+                             arguments:#"{"node":"acer-node","operation":"shell.exec","parameters":{"command":"echo hi"}}"#)
+            }
+            XCTAssertNil(r.control?.blocker)
+            XCTAssertEqual(r.control?.operations.first?.state,.failed)
+            XCTAssertEqual(r.control?.operations.first?.destination,"acer-node")
+            XCTAssertEqual(r.control?.operations.first?.diagnostic,"node-operation-unavailable")
+            return .init(kind:"complete",message:"Handled missing capability")
+        },call:{_,_,_,_ in
+            throw AgentPreflightRejection("node-operation-unavailable")
+        })
+        let done=try await wait(rt,run.id)
+        XCTAssertEqual(done.status,"complete")
+        XCTAssertEqual(done.control?.operations.first?.state,.failed)
+    }
+    func testNonCooperativeToolTimesOutWithoutBlockingRuntime() async throws {
+        let started=Date()
+        do {
+            _=try await MiataAgentRuntime.callWithTimeout(seconds:1) {
+                let deadline=Date().addingTimeInterval(15)
+                while Date()<deadline {
+                    try? await Task.sleep(nanoseconds:100_000_000)
+                }
+                return "late-result"
+            }
+            XCTFail("Expected operation-wall-clock-timeout")
+        } catch {
+            let elapsed=Date().timeIntervalSince(started)
+            XCTAssertLessThan(elapsed,4.0)
+            XCTAssertEqual(AgentStepFailure.safeCode(error),"operation-wall-clock-timeout")
+        }
+    }
 }
-
