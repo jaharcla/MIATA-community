@@ -213,10 +213,12 @@ enum AgentContextProgram {
 struct AgentContextArchive {
     let directory:URL
     func write(_ fact:MiataAgentFact,run:UUID)throws {
-        guard fact.value.utf8.count<=1048576,fact.sequence>0,fact.sequence<=12000 else {throw AgentStepFailure("context-archive-limit")}
+        guard fact.value.utf8.count<=1048576,fact.sequence>0 else {throw AgentStepFailure("context-archive-limit")}
         let root=directory.appendingPathComponent(run.uuidString+".context",isDirectory:true)
         try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
-        let file=root.appendingPathComponent(String(fact.sequence)+".json")
+        let shard=root.appendingPathComponent(String((fact.sequence-1)/1024),isDirectory:true)
+        try FileManager.default.createDirectory(at:shard,withIntermediateDirectories:true)
+        let file=shard.appendingPathComponent(String(fact.sequence)+".json")
         try JSONEncoder().encode(fact).write(to:file,options:.atomic)
     }
     func search(run:UUID,query:String,before:Int?,through:Int)throws->String {
@@ -238,7 +240,9 @@ struct AgentContextArchive {
     }
     func read(run:UUID,sequence:Int,through:Int)throws->MiataAgentFact {
         guard sequence>0,sequence<=through else {throw AgentStepFailure("context-event-not-found")}
-        let file=directory.appendingPathComponent(run.uuidString+".context").appendingPathComponent(String(sequence)+".json")
+        let root=directory.appendingPathComponent(run.uuidString+".context")
+        let sharded=root.appendingPathComponent(String((sequence-1)/1024)).appendingPathComponent(String(sequence)+".json")
+        let file=FileManager.default.fileExists(atPath:sharded.path) ? sharded:root.appendingPathComponent(String(sequence)+".json")
         let data=try Data(contentsOf:file)
         guard data.count<=2*1024*1024 else {throw AgentStepFailure("context-archive-limit")}
         let fact=try JSONDecoder().decode(MiataAgentFact.self,from:data)

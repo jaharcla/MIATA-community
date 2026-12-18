@@ -130,7 +130,7 @@ actor MiataAgentRuntime {
     static func executionSlots(_ pressure:InferenceAdmission.Pressure)->Int {
         min(parallelLimit,InferenceAdmission.limit(pressure))
     }
-    static let retryLimit = 3
+    static let retryLimit = 8
     private let directory: URL
     private var runs: [UUID: MiataAgentRun] = [:]
     private var runStore:AgentRunStore?
@@ -228,7 +228,7 @@ actor MiataAgentRuntime {
         if let budget {
             guard budget.valid else {throw Failure.invalid}
             run.control=budget.control()
-        } else {run.control=AgentExecutionControl()}
+        } else {run.control=AgentExecutionControl();run.control?.continuous=true}
         try save(run)
         active = id
         return runs[id]!
@@ -240,7 +240,7 @@ actor MiataAgentRuntime {
     func resume(_ id: UUID, decide: @escaping Decide, call: @escaping Call, verify: Verify? = nil, advisory:Verify? = nil) throws {
         guard active == nil, task == nil else { throw Failure.busy }
         var r = try snapshot(id)
-        guard r.status=="interrupted",let control=r.control,control.quiescent,control.blocker==nil,Date()<control.deadline else {throw Failure.invalid}
+        guard r.status=="interrupted",let control=r.control,control.quiescent,control.blocker==nil,(control.continuous==true || Date()<control.deadline) else {throw Failure.invalid}
         r.status="running"
         r.control?.drainRequested=false
         try save(r);active=id
@@ -298,7 +298,7 @@ actor MiataAgentRuntime {
         run.evidence?.removeValue(forKey:worker);run.hive.removeValue(forKey:worker)
         note("Recovered confirmed node receipt for "+name+". Revalidate the current workspace before completion.",&run.workers[w])
         try journal("operation_reconciled",operation.uuidString+" "+name,worker:c.operations[i].worker,in:&run)
-        if c.quiescent,c.blocker==nil,Date()<c.deadline {run.status="interrupted"}
+        if c.quiescent,c.blocker==nil,(c.continuous==true || Date()<c.deadline) {run.status="interrupted"}
         try save(run,receipt:previous == .succeeded ? nil:(operation,data))
         return runs[id]!
     }
@@ -312,8 +312,8 @@ actor MiataAgentRuntime {
         var run=try snapshot(id)
         let goal=newGoal.trimmingCharacters(in:.whitespacesAndNewlines)
         guard run.revision==expectedRevision,run.status=="interrupted",let control=run.control,
-              control.quiescent,control.blocker==nil,Date()<control.deadline,
-              run.calls<min(run.callBudget ?? Self.callLimit,control.modelLimit),
+              control.quiescent,control.blocker==nil,(control.continuous==true || Date()<control.deadline),
+              (control.continuous==true || run.calls<min(run.callBudget ?? Self.callLimit,control.modelLimit)),
               !goal.isEmpty,goal.utf8.count<=8192,goal != run.activeGoal,
               (run.goalHistory?.count ?? 0)<8,run.workspace==nil else {throw Failure.invalid}
         var history=run.goalHistory ?? []
@@ -334,6 +334,7 @@ actor MiataAgentRuntime {
         var r = try snapshot(id)
         guard r.status == "running" || r.status == "interrupted" else { throw Failure.invalid }
         r.status = "cancelled"
+        r.control?.restore()
         try save(r)
         if active == id { task?.cancel() }
     }
@@ -375,14 +376,14 @@ actor MiataAgentRuntime {
     }
     func reserveProviderAttempt(_ id:UUID,worker:UUID,goalRevision:Int,route:String,requestBytes:Int)throws {
         guard var run=runs[id],run.status=="running",var control=run.control,control.goalRevision==goalRevision,
-              control.blocker==nil,control.drainRequested != true,!control.uncertain,Date()<control.deadline,
+              control.blocker==nil,control.drainRequested != true,!control.uncertain,(control.continuous==true || Date()<control.deadline),
               run.workers.contains(where:{$0.id==worker && $0.phase=="running"}),
               !route.isEmpty,route.utf8.count<=256,requestBytes>0,requestBytes<=1024*1024 else {throw Failure.invalid}
         let reservation=requestBytes+4096
         let limit=control.tokenReservationLimit ?? 8_000_000
         var attempts=control.providerAttempts ?? []
-        guard attempts.count<(control.providerAttemptLimit ?? control.modelLimit),
-              (control.reservedTokenUnits ?? 0)<=limit-reservation else {
+        guard control.continuous==true || (attempts.count<(control.providerAttemptLimit ?? control.modelLimit) &&
+              (control.reservedTokenUnits ?? 0)<=limit-reservation) else {
             control.blocker="provider-attempt-or-token-reservation-budget-exhausted"
             run.control=control;try save(run);throw Failure.budget
         }
@@ -400,7 +401,7 @@ actor MiataAgentRuntime {
               tokens>=0,tokens<=100_000_000 else {return}
         attempts[i].reportedTokens=tokens
         c.providerAttempts=attempts;c.reportedTokens=(c.reportedTokens ?? 0)+tokens
-        if tokens>attempts[i].reservation || (c.reportedTokens ?? 0)>(c.tokenReservationLimit ?? 8_000_000) {
+        if c.continuous != true && (tokens>attempts[i].reservation || (c.reportedTokens ?? 0)>(c.tokenReservationLimit ?? 8_000_000)) {
             c.blocker="provider-reported-token-budget-exceeded"
         }
         run.control=c;try save(run)
@@ -445,7 +446,7 @@ actor MiataAgentRuntime {
         while true {
             try Task.checkCancellation()
             guard let run=runs[id],run.status=="running",let control=run.control,control.blocker==nil,!control.uncertain,control.drainRequested != true,
-                  Date()<control.deadline,control.operations.count<control.toolLimit,
+                  (control.continuous==true || Date()<control.deadline),(control.continuous==true || control.operations.count<control.toolLimit),
                   control.resultBytes<128*1024*1024 else {throw AgentStepFailure("execution-governor-denied")}
             if control.inFlight<control.concurrencyLimit {break}
             try await Task.sleep(nanoseconds:100_000_000)
@@ -548,19 +549,48 @@ actor MiataAgentRuntime {
         } else if graph != nil || node != nil {throw Failure.invalid}
         op.workspaceContext=run.workspace?.context
         op.fence=control.operations.count+1
-        op.expiresAt=min(control.deadline,Date().addingTimeInterval(90))
+        op.expiresAt=control.continuous==true ? Date().addingTimeInterval(90):min(control.deadline,Date().addingTimeInterval(90))
         control.operations.append(op);run.control=control
         try save(run)
         let result:String
+        var confirmedRemoteFailure=false
         do {
-            let remaining=max(1,min(90,Int(control.deadline.timeIntervalSinceNow)))
+            let remaining=control.continuous==true ? 90:max(1,min(90,Int(control.deadline.timeIntervalSinceNow)))
             let snapshotRun=run
-            result=try await Self.callWithTimeout(seconds:remaining) {
+            var observed=try await Self.callWithTimeout(seconds:remaining) {
                 try await call(snapshotRun,w,tool,args)
             }
+            if tool=="agent_node_call" {
+                while let payload=(try? JSONSerialization.jsonObject(with:Data(observed.utf8))) as? [String:Any],
+                      let state=payload["state"] as? String,["queued","running"].contains(state) {
+                    guard (payload["id"] as? String).flatMap(UUID.init(uuidString:))==op.id else {
+                        throw AgentStepFailure("node-job-identity-mismatch")
+                    }
+                    try Task.checkCancellation()
+                    guard let current=runs[id],current.status=="running",
+                          current.control?.goalRevision==control.goalRevision,
+                          current.control?.drainRequested != true else {throw Failure.interrupted}
+                    let pollArgs=String(decoding:try JSONSerialization.data(withJSONObject:["id":op.id.uuidString]),as:UTF8.self)
+                    try await Task.sleep(nanoseconds:1_000_000_000)
+                    observed=try await Self.callWithTimeout(seconds:90) {
+                        try await call(current,w,"agent_node_job",pollArgs)
+                    }
+                }
+            }
+            if tool=="agent_node_call" {
+                guard let payload=(try? JSONSerialization.jsonObject(with:Data(observed.utf8))) as? [String:Any],
+                      let jobID=payload["id"] as? String,UUID(uuidString:jobID)==op.id,
+                      let state=payload["state"] as? String else {throw AgentStepFailure("invalid-node-job-result")}
+                if state=="failed" || state=="cancelled" {
+                    confirmedRemoteFailure=true
+                    throw AgentStepFailure("remote-job-"+state+"-inspect-arguments-and-node-diagnostics")
+                }
+                guard state=="succeeded" else {throw AgentStepFailure("unknown-node-job-state")}
+            }
+            result=observed
         } catch {
             if var fresh=runs[id],var c=fresh.control,let i=c.operations.firstIndex(where:{$0.id==op.id}) {
-                let knownRejected=error is AgentPreflightRejection
+                let knownRejected=error is AgentPreflightRejection || (confirmedRemoteFailure && safe)
                 c.operations[i].state=(safe || knownRejected) ? .failed:.uncertain
                 c.operations[i].finishedAt=Date()
                 c.operations[i].diagnostic=AgentStepFailure.safeCode(error)
@@ -610,7 +640,7 @@ actor MiataAgentRuntime {
             }
             throw AgentStepFailure("result-persistence-unconfirmed")
         }
-        guard fresh.status=="running",Date()<c.deadline,c.blocker==nil else {throw Failure.interrupted}
+        guard fresh.status=="running",(c.continuous==true || Date()<c.deadline),c.blocker==nil else {throw Failure.interrupted}
         return result
     }
     static func kaggleNotebookReference(_ value:String,run:UUID)->String? {
@@ -685,7 +715,7 @@ actor MiataAgentRuntime {
     }
     private func prepareGraph(_ decision:MiataAgentDecision,id:UUID,worker:UUID)throws->UUID {
         guard var run=runs[id],run.status=="running",var c=run.control,c.blocker==nil,c.drainRequested != true,
-              Date()<c.deadline,let w=run.workers.first(where:{$0.id==worker && $0.phase=="running"}),
+              (c.continuous==true || Date()<c.deadline),let w=run.workers.first(where:{$0.id==worker && $0.phase=="running"}),
               w.icmStage != "initial",w.icmStage != "final",let specs=decision.graph,let label=decision.key,
               (c.graphs?.count ?? 0)<64,!(c.graphs ?? []).contains(where:{$0.worker==worker && $0.goalRevision==c.goalRevision && !$0.terminal}) else {
             throw AgentStepFailure("graph-admission-denied")
@@ -699,7 +729,7 @@ actor MiataAgentRuntime {
         while true {
             try Task.checkCancellation()
             guard var run=runs[id],run.status=="running",var c=run.control,c.blocker==nil,c.drainRequested != true,
-                  Date()<c.deadline,var graphs=c.graphs,let g=graphs.firstIndex(where:{$0.id==graph && $0.worker==worker && $0.goalRevision==c.goalRevision}) else {
+                  (c.continuous==true || Date()<c.deadline),var graphs=c.graphs,let g=graphs.firstIndex(where:{$0.id==graph && $0.worker==worker && $0.goalRevision==c.goalRevision}) else {
                 throw AgentStepFailure("graph-execution-paused")
             }
             graphs[g].resolveBlocked()
@@ -814,7 +844,7 @@ actor MiataAgentRuntime {
     private func apply(_ decision: MiataAgentDecision, to id: UUID, worker: UUID, call: @escaping Call) async throws {
         guard var r = runs[id], r.status == "running", let i = r.workers.firstIndex(where: { $0.id == worker }),
               r.workers[i].phase == "running" else { return }
-        guard let control=r.control,control.blocker==nil,!control.uncertain,control.drainRequested != true,Date()<control.deadline else {throw AgentStepFailure("execution-governor-denied")}
+        guard let control=r.control,control.blocker==nil,!control.uncertain,control.drainRequested != true,(control.continuous==true || Date()<control.deadline) else {throw AgentStepFailure("execution-governor-denied")}
         let message = Self.clipped(decision.message)
         if ["progress","tool","swarm","problem","program","remember","switch_workspace"].contains(decision.kind) {
             var proposal=decision
@@ -831,6 +861,16 @@ actor MiataAgentRuntime {
             let fingerprint=AgentExecutionControl.hash((r.workers[i].icmStage ?? "")+String(decoding:try encoder.encode(proposal),as:UTF8.self))
             let repeats=r.workers[i].lastProposalDigest==fingerprint ? (r.workers[i].repeatedProposalCount ?? 0)+1:1
             r.workers[i].lastProposalDigest=fingerprint;r.workers[i].repeatedProposalCount=repeats
+            if repeats>3 && control.continuous==true {
+                r.workers[i].repeatedProposalCount=0
+                r.workers[i].lastProposalDigest=nil
+                r.workers[i].mode="repair"
+                r.workers[i].phase="ready"
+                r.workers[i].attempts+=1
+                note("Repeated proposal detected. Inspect existing results and choose a different next action; continue the goal.",&r.workers[i])
+                try journal("recovery","repeated proposal redirected",worker:worker,in:&r)
+                try save(r);return
+            }
             if repeats>3 {
                 r.workers[i].phase="blocked";r.workers[i].lastFailure="repeated-identical-proposal"
                 try journal("circuit_breaker","repeated-identical-proposal",worker:worker,in:&r)
@@ -985,7 +1025,14 @@ actor MiataAgentRuntime {
             let signature=AgentExecutionControl.hash(found.map{$0.kind+":"+$0.value}.sorted().joined(separator:"\n"))
             let count=r.workers[i].retrievalEvidenceDigest==signature ? (r.workers[i].stagnantRetrievalCount ?? 0)+1:1
             r.workers[i].retrievalEvidenceDigest=signature;r.workers[i].stagnantRetrievalCount=count
-            if count>3 {
+            if count>3 && control.continuous==true {
+                r.workers[i].stagnantRetrievalCount=0
+                r.workers[i].mode="repair"
+                r.workers[i].phase="ready"
+                r.workers[i].attempts+=1
+                note("Retrieval repeated without new evidence. Change the query or use another tool.",&r.workers[i])
+                try journal("recovery","retrieval redirected",worker:worker,in:&r)
+            } else if count>3 {
                 r.workers[i].phase="blocked";r.workers[i].lastFailure="context-retrieval-stalled"
                 try journal("circuit_breaker","context-retrieval-stalled",worker:worker,in:&r)
             } else {
@@ -1008,7 +1055,7 @@ actor MiataAgentRuntime {
             r.workers[i].attempts += 1
             if var c=r.control {c.recoveryCount+=1;r.control=c}
             note(message, &r.workers[i])
-            if r.workers[i].attempts >= Self.retryLimit { r.workers[i].phase = "blocked" }
+            if r.control?.continuous != true && r.workers[i].attempts >= Self.retryLimit { r.workers[i].phase = "blocked" }
             else {
                 // The original worker repairs; only explicitly independent tasks continue.
                 if let tasks = decision.tasks, !tasks.isEmpty {
@@ -1167,7 +1214,7 @@ actor MiataAgentRuntime {
                 let rawArgs=try instruction.source.map{try value($0)} ?? instruction.arguments ?? "{}"
                 let args=try AgentWorkspaceArguments.resolve(rawArgs,tool:name,run:r,worker:worker)
                 guard args.utf8.count<=8192,(try? JSONSerialization.jsonObject(with:Data(args.utf8))) is [String:Any],
-                      (r.programCalls ?? 0)<(r.control?.toolLimit ?? 1024) else {throw Failure.budget}
+                      (r.control?.continuous==true || (r.programCalls ?? 0)<(r.control?.toolLimit ?? 1024)) else {throw Failure.budget}
                 _=try AgentContextProgram.key(destination,worker:worker,write:true)
                 r.programCalls=(r.programCalls ?? 0)+1
                 try journal("program_tool_intent",name,worker:worker,in:&r)
@@ -1228,7 +1275,7 @@ actor MiataAgentRuntime {
     private func executeBatch(_ calls:[AgentProgramCall],id:UUID,worker:UUID,call:@escaping Call) async throws {
         guard var run=runs[id],run.status=="running",let w=run.workers.first(where:{$0.id==worker}) else {throw Failure.interrupted}
         let count=calls.count
-        guard (run.programCalls ?? 0)+count<=(run.control?.toolLimit ?? 1024) else {throw Failure.budget}
+        guard run.control?.continuous==true || (run.programCalls ?? 0)+count<=(run.control?.toolLimit ?? 1024) else {throw Failure.budget}
         var destinations=Set<String>()
         var prepared:[(String,String,String)]=[]
         for item in calls {
@@ -1250,7 +1297,7 @@ actor MiataAgentRuntime {
             try Task.checkCancellation()
             guard var latest=runs[id],latest.status=="running" else {throw Failure.interrupted}
             let chunk=Array(prepared[base..<min(base+width,count)])
-            guard (latest.programCalls ?? 0)+chunk.count<=(latest.control?.toolLimit ?? 1024) else {throw Failure.budget}
+            guard latest.control?.continuous==true || (latest.programCalls ?? 0)+chunk.count<=(latest.control?.toolLimit ?? 1024) else {throw Failure.budget}
             latest.programCalls=(latest.programCalls ?? 0)+chunk.count
             try journal("batch_group",String(chunk.count),worker:worker,in:&latest)
             for item in chunk {try journal("batch_tool_intent",item.0+" -> "+item.1,worker:worker,in:&latest)}
@@ -1301,12 +1348,12 @@ actor MiataAgentRuntime {
         if r.workers[i].verification == "pending" { r.workers[i].verification = "rejected" }
         try journal("failure",reason,worker:worker,in:&r)
         note(reason, &r.workers[i])
-        r.workers[i].phase = r.workers[i].attempts >= Self.retryLimit || r.control?.blocker != nil ? "blocked" : "ready"
+        r.workers[i].phase = (r.control?.continuous != true && r.workers[i].attempts >= Self.retryLimit) || r.control?.blocker != nil ? "blocked" : "ready"
         try save(r)
     }
     private func verificationResult(_ id:UUID,worker:UUID,decision:MiataAgentDecision?) throws {
         guard var r = runs[id], r.status == "running",let i = r.workers.firstIndex(where:{$0.id == worker}),r.workers[i].phase == "running" else {return}
-        guard let c=r.control,c.blocker==nil,!c.uncertain,Date()<c.deadline else {throw AgentStepFailure("verification-governor-denied")}
+        guard let c=r.control,c.blocker==nil,!c.uncertain,(c.continuous==true || Date()<c.deadline) else {throw AgentStepFailure("verification-governor-denied")}
         let approved = decision?.kind == "accept" && !(decision?.message.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty ?? true)
         let explanation = Self.clipped(decision?.message ?? "Independent reviewer unavailable")
         try journal(approved ? "review_accepted":"review_rejected",explanation,worker:worker,in:&r)
@@ -1322,7 +1369,7 @@ actor MiataAgentRuntime {
             r.workers[i].verification = "rejected"
             r.workers[i].mode = "repair"
             note("Independent review: "+explanation,&r.workers[i])
-            r.workers[i].phase = attempts >= Self.retryLimit ? "blocked":"ready"
+            r.workers[i].phase = r.control?.continuous != true && attempts >= Self.retryLimit ? "blocked":"ready"
         }
         try save(r)
     }
@@ -1372,7 +1419,7 @@ actor MiataAgentRuntime {
             try acknowledgeStep(id,worker:worker.id,failed:false)
             let latest=runs[id] ?? context
             guard latest.control?.drainRequested != true else {throw AgentStepFailure("drain-requested")}
-            guard latest.control?.blocker==nil,Date()<(latest.control?.deadline ?? .distantPast) else {throw AgentStepFailure("execution-governor-denied")}
+            guard latest.control?.blocker==nil,(latest.control?.continuous==true || Date()<(latest.control?.deadline ?? .distantPast)) else {throw AgentStepFailure("execution-governor-denied")}
             guard latest.status=="running",let current=latest.workers.first(where:{$0.id==worker.id}) else {return worker.id}
             if current.icmStage=="initial",latest.workspace?.context=="infiniteboard-benchmark",
                !(latest.control?.operations.contains(where:{$0.worker==worker.id && $0.tool=="workspace_bootstrap" && $0.workspaceContext==latest.workspace?.context && $0.state == .succeeded}) ?? false) {
@@ -1413,6 +1460,11 @@ actor MiataAgentRuntime {
                 r.workers[i].phase="ready"
                 try save(r)
             } else {
+                if latest.control?.continuous==true && max(current.attempts,current.verificationAttempts ?? 0)>1 {
+                    try await Task.sleep(nanoseconds:UInt64(min(30,max(current.attempts,current.verificationAttempts ?? 0)))*1_000_000_000)
+                }
+                try Task.checkCancellation()
+                guard runs[id]?.status=="running",runs[id]?.control?.drainRequested != true else {throw Failure.interrupted}
                 let decision = try await decide(latest,current)
                 try Task.checkCancellation()
                 if decision.kind=="graph" {
@@ -1427,7 +1479,7 @@ actor MiataAgentRuntime {
             // reconciliation blockers still apply.
             if !failed,var fresh=runs[id],fresh.status=="running",fresh.control?.blocker==nil,
                let j=fresh.workers.firstIndex(where:{$0.id==worker.id}),fresh.workers[j].attempts>0,
-               fresh.control?.operations.dropFirst(latest.control?.operations.count ?? 0).contains(where:{$0.worker==worker.id && $0.state == .succeeded && $0.applied})==true {
+               fresh.control?.operations.dropFirst(latest.control?.operations.count ?? 0).contains(where:{$0.worker==worker.id && $0.state == .succeeded})==true {
                 fresh.workers[j].attempts=0;fresh.workers[j].mode="work";fresh.workers[j].lastFailure=nil
                 try save(fresh)
             }
@@ -1474,7 +1526,7 @@ actor MiataAgentRuntime {
                         try save(r);return
                     }
                     let stopped=control?.drainRequested==true || control==nil || control?.blocker != nil || control?.uncertain==true ||
-                        (control?.recoveryCount ?? 128)>=128 || Date()>=(control?.deadline ?? .distantPast)
+                        (control?.continuous != true && ((control?.recoveryCount ?? 128)>=128 || Date()>=(control?.deadline ?? .distantPast)))
                     if stopped && inflight.isEmpty {
                         r.status="blocked"
                         if r.control?.blocker==nil {
@@ -1483,7 +1535,7 @@ actor MiataAgentRuntime {
                         }
                         try save(r);return
                     }
-                    let remaining=min(r.callBudget ?? Self.callLimit,control?.modelLimit ?? 0)-r.calls
+                    let remaining=control?.continuous==true ? Int.max:min(r.callBudget ?? Self.callLimit,control?.modelLimit ?? 0)-r.calls
                     let slots=stopped ? 0:max(0,min(Self.executionSlots(InferenceAdmission.systemPressure())-inflight.count,remaining))
                     let selected = Array(r.workers.indices.filter { i in
                         let w = r.workers[i]
@@ -1506,6 +1558,32 @@ actor MiataAgentRuntime {
                                 let w = r.workers[i]
                                 if r.workers.contains(where:{ $0.phase == "blocked" && ($0.parent == w.id || (w.dependencies ?? []).contains($0.id)) }) { r.workers[i].phase = "blocked" }
                             }
+                        }
+                        // Continuous runs recover stalled worker graphs without replaying uncertain operations.
+                        if control?.continuous==true,control?.quiescent==true,control?.blocker==nil,
+                           !r.workers.allSatisfy({$0.phase=="complete"}) {
+                            let recoverable=r.workers.indices.filter { i in
+                                let w=r.workers[i]
+                                return w.phase=="blocked" && (w.dependencies ?? []).allSatisfy { dep in
+                                    r.workers.contains { $0.id==dep && $0.phase=="complete" }
+                                } && !r.workers.contains { $0.parent==w.id && $0.phase != "complete" }
+                            }
+                            if !recoverable.isEmpty {
+                                for i in recoverable {
+                                    r.workers[i].phase=r.workers[i].verification=="pending" ? "verify":"ready"
+                                    r.workers[i].mode="repair"
+                                    r.workers[i].attempts+=1
+                                    note("Automatic recovery: diagnose the failure and choose a different strategy.",&r.workers[i])
+                                }
+                                r.control?.recoveryCount+=1
+                                try save(r)
+                                try await Task.sleep(nanoseconds:5_000_000_000)
+                                continue
+                            }
+                            // Persist the stalled graph before waiting; cancellation remains responsive.
+                            try save(r)
+                            try await Task.sleep(nanoseconds:10_000_000_000)
+                            continue
                         }
                         r.status = r.workers.allSatisfy{$0.phase == "complete"} && r.control?.quiescent==true && r.control?.blocker==nil ? "complete":"blocked"
                         if r.status=="blocked",r.control?.blocker==nil {

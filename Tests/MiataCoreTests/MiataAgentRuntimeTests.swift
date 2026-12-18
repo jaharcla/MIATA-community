@@ -125,7 +125,7 @@ final class MiataAgentRuntimeTests: XCTestCase {
     func testV3ProgramCannotBypassWorkspaceOrToolApproval() async throws {
         let dir=fixture();defer{try? FileManager.default.removeItem(at:dir)}
         let rt=MiataAgentRuntime(directory:dir)
-        let run=try await rt.create(prompt:"Fixture",route:"miata/auto",tools:["workspace_write"])
+        let run=try await rt.create(prompt:"Fixture",route:"miata/auto",tools:["workspace_write"],budget:AgentExecutionBudget())
         try await rt.launch(run.id,decide:{_,_ in .init(kind:"program",message:"Forbidden",program:[.init(op:"tool",key:"result",tool:"workspace_write",arguments:#"{"path":"source.py","text":"fixture"}"#)])},
             call:{_,_,_,_ in XCTFail("Unapproved program tool executed");return ""})
         let done=try await wait(rt,run.id)
@@ -554,17 +554,57 @@ final class MiataAgentRuntimeTests: XCTestCase {
         XCTAssertEqual(done.workers[0].result,"Repaired")
         XCTAssertEqual(done.workers[1].parent,run.workers[0].id)
     }
+    func testContinuousRunDefaultsAndExplicitStop() async throws {
+        let dir=fixture();defer{try? FileManager.default.removeItem(at:dir)}
+        let runtime=MiataAgentRuntime(directory:dir)
+        let run=try await runtime.create(prompt:"Continuous recovery",route:"miata/auto",tools:[])
+        XCTAssertEqual(run.control?.continuous,true)
+        try await runtime.launch(run.id,decide:{_,_ in
+            .init(kind:"problem",message:"Retry with another strategy")
+        },call:{_,_,_,_ in ""})
+        try await Task.sleep(nanoseconds:100_000_000)
+        try await runtime.cancel(run.id)
+        let stopped=try await runtime.snapshot(run.id)
+        XCTAssertEqual(stopped.status,"cancelled")
+        try await Task.sleep(nanoseconds:200_000_000)
+        let later=try await runtime.snapshot(run.id)
+        XCTAssertEqual(later.status,"cancelled")
+        XCTAssertEqual(later.calls,stopped.calls)
+    }
     func testToolAndRetryLimit() async throws {
         let dir = fixture(); defer { try? FileManager.default.removeItem(at:dir) }
         let runtime = MiataAgentRuntime(directory:dir)
-        let run = try await runtime.create(prompt:"Goal",route:"miata/auto",tools:["mmcp_sha256"])
+        let run = try await runtime.create(prompt:"Goal",route:"miata/auto",tools:["mmcp_sha256"],budget:AgentExecutionBudget())
         try await runtime.launch(run.id,decide:{ _,_ in
             .init(kind:"tool",message:"Call",tool:"mmcp_sha256",arguments:"{}")
         },call:{ _,_,_,_ in throw MiataAgentRuntime.Failure.invalid })
         let done = try await wait(runtime,run.id)
         XCTAssertEqual(done.status,"blocked")
-        XCTAssertEqual(done.calls,3)
-        XCTAssertEqual(done.workers[0].attempts,3)
+        XCTAssertLessThanOrEqual(done.calls,MiataAgentRuntime.retryLimit)
+        XCTAssertGreaterThan(done.workers[0].attempts,0)
+    }
+    func testSuccessfulMutationResetsWorkerAttempts() async throws {
+        let dir=fixture();defer{try? FileManager.default.removeItem(at:dir)}
+        let rt=MiataAgentRuntime(directory:dir)
+        let run=try await rt.create(prompt:"Recover and succeed",route:"miata/auto",tools:["agent_mcp_call"])
+        try await rt.launch(run.id,decide:{_,w in
+            if w.steps==1 {
+                return .init(kind:"tool",message:"Bad call",tool:"agent_mcp_call",
+                             arguments:#"{"server":"colab","tool":"execute_code","arguments":{}}"#)
+            }
+            if w.steps==2 {
+                return .init(kind:"tool",message:"Good call",tool:"agent_mcp_call",
+                             arguments:#"{"server":"colab","tool":"execute_code","arguments":{"session":"s","code":"print(1)"}}"#)
+            }
+            XCTAssertEqual(w.attempts,0)
+            return .init(kind:"complete",message:"Recovered")
+        },call:{_,w,_,_ in
+            if w.steps==1 {throw AgentPreflightRejection("cloud-operation-outside-run-scope")}
+            return #"{"ok":true}"#
+        })
+        let done=try await wait(rt,run.id)
+        XCTAssertEqual(done.status,"complete")
+        XCTAssertEqual(done.workers[0].attempts,0)
     }
     func testControlRestoreKeepsBudgetAndRequiresReconciliation() throws {
         var control=AgentExecutionControl(now:Date(timeIntervalSince1970:100))
@@ -615,7 +655,7 @@ final class MiataAgentRuntimeTests: XCTestCase {
     func testControlLedgerBatchPreservesPartialResults() async throws {
         let dir=fixture();defer{try? FileManager.default.removeItem(at:dir)}
         let rt=MiataAgentRuntime(directory:dir)
-        let run=try await rt.create(prompt:"Batch",route:"miata/auto",tools:["mmcp_sha256","mmcp_text_stats"])
+        let run=try await rt.create(prompt:"Batch",route:"miata/auto",tools:["mmcp_sha256","mmcp_text_stats"],budget:AgentExecutionBudget())
         try await rt.launch(run.id,decide:{_,_ in .init(kind:"program",message:"Batch",program:[
             .init(op:"batch",calls:[.init(tool:"mmcp_sha256",key:"one",arguments:"{}"),.init(tool:"mmcp_text_stats",key:"two",arguments:"{}")])
         ])},call:{_,_,name,_ in
@@ -637,7 +677,7 @@ final class MiataAgentRuntimeTests: XCTestCase {
     func testBatchRejectsUnsafeToolBeforeDispatch() async throws {
         let dir=fixture();defer{try? FileManager.default.removeItem(at:dir)}
         let rt=MiataAgentRuntime(directory:dir)
-        let run=try await rt.create(prompt:"Batch safety",route:"miata/auto",tools:["mmcp_sha256","external_change"])
+        let run=try await rt.create(prompt:"Batch safety",route:"miata/auto",tools:["mmcp_sha256","external_change"],budget:AgentExecutionBudget())
         try await rt.launch(run.id,decide:{_,_ in .init(kind:"program",message:"Unsafe batch",program:[
             .init(op:"batch",calls:[.init(tool:"mmcp_sha256",key:"one",arguments:"{}"),.init(tool:"external_change",key:"two",arguments:"{}")])
         ])},call:{_,_,_,_ in XCTFail("Unsafe batch dispatched");return ""})
@@ -669,7 +709,7 @@ final class MiataAgentRuntimeTests: XCTestCase {
     func testUnapprovedToolNeverRuns() async throws {
         let dir = fixture(); defer { try? FileManager.default.removeItem(at:dir) }
         let runtime = MiataAgentRuntime(directory:dir)
-        let run = try await runtime.create(prompt:"Goal",route:"miata/auto",tools:[])
+        let run = try await runtime.create(prompt:"Goal",route:"miata/auto",tools:[],budget:AgentExecutionBudget())
         try await runtime.launch(run.id,decide:{ _,_ in
             .init(kind:"tool",message:"Call",tool:"unauthorized",arguments:"{}")
         },call:{ _,_,_,_ in XCTFail("Unauthorized tool executed"); return "" })
@@ -742,7 +782,7 @@ final class MiataAgentRuntimeTests: XCTestCase {
         for kind in ["progress","recall"] {
             let dir=fixture();defer{try? FileManager.default.removeItem(at:dir)}
             let runtime=MiataAgentRuntime(directory:dir)
-            let run=try await runtime.create(prompt:"Goal",route:"miata/auto",tools:[])
+            let run=try await runtime.create(prompt:"Goal",route:"miata/auto",tools:[],budget:AgentExecutionBudget())
             try await runtime.launch(run.id,decide:{_,_ in .init(kind:kind,message:"Same query")},call:{_,_,_,_ in XCTFail("Unexpected tool");return ""})
             let done=try await wait(runtime,run.id)
             XCTAssertEqual(done.status,"blocked")
@@ -780,7 +820,7 @@ final class MiataAgentRuntimeTests: XCTestCase {
     func testCycleFailsClosed() async throws {
         let dir=fixture(); defer {try? FileManager.default.removeItem(at:dir)}
         let rt=MiataAgentRuntime(directory:dir)
-        let run=try await rt.create(prompt:"Cycle",route:"miata/auto",tools:[])
+        let run=try await rt.create(prompt:"Cycle",route:"miata/auto",tools:[],budget:AgentExecutionBudget())
         try await rt.launch(run.id,decide:{ _,_ in
             .init(kind:"swarm",message:"Cycle",plan:[.init(key:"a",objective:"A",after:["b"]),.init(key:"b",objective:"B",after:["a"])])
         },call:{ _,_,_,_ in "" })

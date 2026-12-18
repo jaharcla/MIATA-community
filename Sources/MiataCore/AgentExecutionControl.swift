@@ -30,6 +30,7 @@ struct AgentOperation:Codable,Sendable,Identifiable {
     var applied=false
 }
 struct AgentExecutionControl:Codable,Sendable {
+    var continuous:Bool?=nil
     var goalRevision=1
     var drainRequested:Bool?=nil
     var sessionState:AgentSessionState?=nil

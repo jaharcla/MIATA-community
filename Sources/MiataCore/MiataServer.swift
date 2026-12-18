@@ -3521,8 +3521,8 @@ extension MiataServer {
             tool("agent_storage_read","Read a UTF-8 text page from an enrolled source, using relative path and optional character offset. Binary files return metadata only.",["source":str,"path":str,"offset":["type":"integer","minimum":0]],["source","path"]),
             tool("agent_storage_write","Create or update a UTF-8 file in an enrolled writable storage root. Existing files require expectedSHA256 from agent_storage_read. Use relative paths.",["source":str,"path":str,"text":str,"expectedSHA256":str],["source","path","text"]),
             tool("agent_node_inventory","Discover live enrolled nodes and their actual callable operations and permission states.",[:],[]),
-            tool("agent_node_call","Submit a job to an enrolled node operation. For agent.exec use parameters {argv:[strings],path:relativeDirectory}; for agent.opencode use a goal. Returns a job ID; use agent_node_job until terminal.",["node":str,"operation":str,"parameters":obj],["node","operation"]),
-            tool("agent_node_job","Inspect a job submitted by this agent run, including terminal output. Does not repeat execution.",["id":str],["id"]),
+            tool("agent_node_call","Submit a job to an enrolled node operation. For agent.exec use parameters {argv:[strings],path:relativeDirectory}; for agent.opencode use a goal. Waits for actual job output; if still active, await the same job ID with agent_node_job without resubmitting.",["node":str,"operation":str,"parameters":obj],["node","operation"]),
+            tool("agent_node_job","Await an existing job submitted by this run, returning terminal output when available. Does not repeat execution.",["id":str],["id"]),
             tool("agent_screenpipe","Read focused desktop screen text from an authenticated recent Screenpipe capture on the enrolled MSI.",[:],[])
         ]
     }
@@ -3567,11 +3567,12 @@ extension MiataServer {
             for server in refresh {_ = try? await discoverApprovedTools(server)}
             try scope("mcp:read")
             var descriptors:[[String:Any]]=[]
+            let canCloudCompute=cloudExecutorGranted() || hotwireGrantedScopes().contains("work-changes:write")
             for server in servers where explicit==nil || server.name==explicit {
                 for (original,schema) in (gatewayTools[server.name] ?? [:]).values where all || server.allowedTools.contains(original) {
                     var item=schema
                     item["server"]=server.name;item["tool"]=original
-                    item["mode"]=AgentCapabilityPolicy.mode(server:server.name,tool:original,schema:schema,cloud:cloudExecutorGranted(),write:hotwireGrantedScopes().contains("work-changes:write"),explicitlyApproved:server.allowedTools.contains(original)) ?? "approval-required"
+                    item["mode"]=AgentCapabilityPolicy.mode(server:server.name,tool:original,schema:schema,cloud:canCloudCompute,write:hotwireGrantedScopes().contains("work-changes:write"),explicitlyApproved:server.allowedTools.contains(original)) ?? "approval-required"
                     descriptors.append(item)
                 }
             }
@@ -3586,9 +3587,10 @@ extension MiataServer {
                   try allMCPToolsEnabled() || server.allowedTools.contains(original) else {throw AgentPreflightRejection("tool-not-approved")}
             do {_ = try await discoverApprovedTools(server)}
             catch {throw AgentPreflightRejection("tool-discovery-unavailable")}
+            let canCloudCompute=cloudExecutorGranted() || hotwireGrantedScopes().contains("work-changes:write")
             guard agentGrantActive(),try gatewayServers().contains(server),
                   let (_,schema)=gatewayTools[server.name]?[MCPGateway.toolName(server:server.name,tool:original)],
-                  let mode=AgentCapabilityPolicy.mode(server:server.name,tool:original,schema:schema,cloud:cloudExecutorGranted(),write:hotwireGrantedScopes().contains("work-changes:write"),explicitlyApproved:server.allowedTools.contains(original)) else {throw AgentPreflightRejection("tool-mode-not-authorized")}
+                  let mode=AgentCapabilityPolicy.mode(server:server.name,tool:original,schema:schema,cloud:canCloudCompute,write:hotwireGrantedScopes().contains("work-changes:write"),explicitlyApproved:server.allowedTools.contains(original)) else {throw AgentPreflightRejection("tool-mode-not-authorized")}
             if name=="agent_tool_schema" {
                 var page=try AgentCapabilityPolicy.schemaPage(schema,offset:input["offset"] as? Int ?? 0)
                 page["server"]=serverName;page["tool"]=original;page["mode"]=mode
@@ -3612,14 +3614,13 @@ extension MiataServer {
             let bearer:String?
             do {bearer=try await gatewayCredential(server)} catch {throw AgentPreflightRejection("cloud-credential-unavailable")}
             guard epoch==gatewayConfigEpoch,agentGrantActive(),try gatewayServers().contains(server),
-                  (!compute || cloudExecutorGranted()),(mode != "write" || hotwireGrantedScopes().contains("work-changes:write")) else {throw AgentPreflightRejection("tool-approval-changed")}
+                  (!compute || canCloudCompute),(mode != "write" || hotwireGrantedScopes().contains("work-changes:write")) else {throw AgentPreflightRejection("tool-approval-changed")}
             let response:[String:Any]
             do {response=try await gatewayExecute(server:server,method:"tools/call",params:["name":original,"arguments":resolved],bearer:bearer)}
             catch {if !mutation {throw AgentPreflightRejection("upstream-read-unavailable")};throw error}
-            // A provider error on a mutation may have uncertain effects; never label it safe to replay.
             if response["isError"] as? Bool==true {
                 if !mutation {throw AgentPreflightRejection("upstream-read-error")}
-                throw AgentStepFailure("upstream-tool-error")
+                return try encoded(AgentCapabilityPolicy.sanitized(response))
             }
             return try encoded(AgentCapabilityPolicy.sanitized(response))
         case "agent_storage_sources":
@@ -3683,8 +3684,23 @@ extension MiataServer {
                 arguments["tools"]="workspace-edit";arguments["contextPolicy"]="workspace"
             }
             guard arguments.count<=8,arguments.values.allSatisfy({$0.utf8.count<=4096}) else {throw AgentPreflightRejection("node-parameter-size")}
-            let job=try await nodes.submit(node:node,operation:op,id:operation.id.uuidString,parameters:arguments)
-            return try encoded(["id":job.id,"state":job.state,"operation":op,"node":node,"next":"Call agent_node_job until terminal; submission is not completion."])
+            let job:NodeJob
+            do {
+                job=try await nodes.submit(node:node,operation:op,id:operation.id.uuidString,parameters:arguments)
+            } catch NodeCoordinator.Failure.unavailable {
+                throw AgentPreflightRejection("node-offline-or-draining")
+            }
+            let deadline=Date().addingTimeInterval(75)
+            var observed=job
+            while ["queued","running"].contains(observed.state) && Date()<deadline {
+                try Task.checkCancellation()
+                try scope(permission)
+                try await nodes.waitForJob(job.id,previous:observed,seconds:min(5,max(0.1,deadline.timeIntervalSinceNow)))
+                guard let latest=await nodes.view().jobs[job.id] else {throw AgentStepFailure("node-job-not-found")}
+                observed=latest
+            }
+            let pending=["queued","running"].contains(observed.state)
+            return try encoded(["id":observed.id,"state":observed.state,"operation":op,"node":node,"output":String((observed.output ?? "").prefix(12000)),"next":pending ? "Job still active. Await the same ID using agent_node_job; never resubmit.":"Terminal result; inspect output before continuing."])
         case "agent_node_job":
             guard let id=input["id"] as? String,let uuid=UUID(uuidString:id),
                   let operation=run.control?.operations.first(where:{$0.id==uuid && $0.tool=="agent_node_call"}),
@@ -3692,7 +3708,16 @@ extension MiataServer {
                   let job=await nodes.view().jobs[id],operation.destination==job.node,
                   let permission=AgentCapabilityPolicy.nodeScope(job.operation) else {throw AgentPreflightRejection("node-job-not-owned-by-run")}
             try scope(permission)
-            return try encoded(["id":job.id,"state":job.state,"output":String((job.output ?? "").prefix(12000))])
+            var observed=job
+            let deadline=Date().addingTimeInterval(75)
+            while ["queued","running"].contains(observed.state) && Date()<deadline {
+                try Task.checkCancellation()
+                try scope(permission)
+                try await nodes.waitForJob(id,previous:observed,seconds:min(5,max(0.1,deadline.timeIntervalSinceNow)))
+                guard let latest=await nodes.view().jobs[id] else {throw AgentStepFailure("node-job-not-found")}
+                observed=latest
+            }
+            return try encoded(["id":observed.id,"state":observed.state,"output":String((observed.output ?? "").prefix(12000))])
 
         case "agent_storage_list","agent_storage_read":
             try scope("storage:read")
