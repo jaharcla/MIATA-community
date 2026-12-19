@@ -163,6 +163,7 @@ final class AgentRunStoreTests:XCTestCase {
         XCTAssertEqual(blocked.control?.providerAttempts?.count,1)
         XCTAssertEqual(blocked.control?.blocker,"provider-attempt-or-token-reservation-budget-exhausted")
         XCTAssertEqual(blocked.control?.providerAttemptLimit,1)
+        XCTAssertEqual(blocked.workers[0].lastFailure,"Step failed: provider-attempt-or-token-reservation-budget-exhausted")
     }
     func testDatabaseRejectsBudgetResetAndIllegalTransition() throws {
         let dir=fixture();defer{try? FileManager.default.removeItem(at:dir)}
